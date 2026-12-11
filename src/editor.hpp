@@ -1,0 +1,573 @@
+#pragma once
+
+#include "grid.hpp"
+#include "platform.hpp"
+
+#include <commctrl.h>
+#include <richedit.h>
+#include <windowsx.h>
+
+#include <atomic>
+#include <filesystem>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+namespace slate {
+
+struct Palette {
+    COLORREF canvas, chrome, paper, desk, ink, muted, line, hover, accent, selection;
+};
+inline constexpr Palette light{
+    RGB(250,249,247), RGB(243,241,237), RGB(255,254,250), RGB(234,232,226), RGB(40,39,36),
+    RGB(101,98,91), RGB(222,219,212), RGB(231,228,220), RGB(68,103,81), RGB(205,226,209)
+};
+inline constexpr Palette dark{
+    RGB(25,27,25), RGB(34,36,32), RGB(35,37,33), RGB(20,22,20), RGB(239,238,231),
+    RGB(183,185,172), RGB(56,59,51), RGB(50,55,46), RGB(164,202,173), RGB(59,87,65)
+};
+inline constexpr int titleHeight = 42;
+inline constexpr int statusHeight = 30;
+inline constexpr int gutterWidth = 37;
+inline constexpr int sectionGutterWidth = 30;
+inline constexpr int scrollbarGutter = 20;
+inline constexpr int firstPageTop = titleHeight * 3 / 2;
+inline constexpr int pageGap = 24;
+inline constexpr UINT headerTimer = 1;
+inline constexpr UINT dragTimer = 2;
+inline constexpr UINT rollTimer = 3;
+inline constexpr UINT caretTimer = 4;
+inline constexpr UINT settingsTimer = 5;
+inline constexpr UINT selectionTimer = 6;
+inline constexpr UINT themeTimer = 7;
+inline constexpr UINT sectionClickTimer = 8;
+inline constexpr UINT statusTimer = 9;
+inline constexpr UINT textDragTimer = 10;
+inline constexpr int minimumZoom = 25;
+inline constexpr int maximumZoom = 200;
+
+double animationProgress(ULONGLONG started, double duration);
+
+enum class HeaderPart { none, menu, theme, pin, minimize, maximize, close, caption };
+enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSection, pasteSection, removeSection };
+enum WindowCommand : UINT { restoreWindow = 5100, moveWindow, sizeWindow, minimizeWindow,
+    maximizeWindow, closeWindow, pinWindow, toggleTheme, followTheme, toggleCleanMode };
+enum PlacementCommand : UINT { placementFill = 5200, placementOverlap, placementObscure, placementApply, placementCancel };
+
+class Paint {
+public:
+    struct Buffer {
+        HDC dc{};
+        HBITMAP image{};
+        HGDIOBJ original{};
+        int width{}, height{};
+        ~Buffer();
+        bool reserve(HDC target, int width, int height);
+    };
+
+    explicit Paint(HWND window, Buffer& buffer);
+    ~Paint();
+    Paint(const Paint&) = delete;
+    Paint& operator=(const Paint&) = delete;
+    HDC dc{};
+    RECT bounds{};
+
+private:
+    HWND window_{};
+    PAINTSTRUCT state_{};
+    HDC target_{};
+    int saved_{};
+};
+
+void fill(HDC dc, const RECT& rect, COLORREF color);
+void stroke(HDC dc, COLORREF color, int x1, int y1, int x2, int y2);
+void roundRect(HDC dc, RECT bounds, int radius, COLORREF color);
+
+class TextDropTarget;
+
+class Editor {
+public:
+    explicit Editor(HINSTANCE instance);
+    bool create(int show);
+    void openInitial(const std::filesystem::path& path);
+    bool preTranslate(const MSG& message);
+
+private:
+    friend class TextDropTarget;
+    HINSTANCE instance_{};
+    HWND window_{};
+    HWND header_{};
+    HWND workspace_{};
+    HWND edit_{};
+    HWND status_{};
+    Paint::Buffer workspaceBuffer_, headerBuffer_, statusBuffer_;
+    HICON icon_{};
+    HFONT uiFont_{};
+    HFONT editFont_{};
+    HFONT foldFont_{};
+    HFONT measureFont_{};
+    unsigned dpi_{96};
+    unsigned uiDpi_{};
+    int fontHeight_{};
+    int plainLine_{};
+    int advance_{};
+    double pageScale_{1.0};
+    POINT viewportScroll_{};
+    int workspaceWidth_{};
+    int workspaceHeight_{};
+    int canvasWidth_{};
+    int canvasHeight_{};
+    struct Spread {
+        int left{}, width{}, height{}, columns{1};
+        std::vector<RECT> sheets;
+        std::vector<int> rowTops;
+    } spread_;
+    bool verticalBar_{}, horizontalBar_{};
+    int asciiAdvance_{};
+    mutable std::array<int, 128> asciiWidths_{};
+    mutable std::unordered_map<std::wstring, int> glyphWidths_;
+    std::optional<Offset> mouseSelection_;
+    std::vector<Range> selectedRanges_;
+    std::optional<std::vector<Range>> retainedSelection_;
+    std::optional<GridPoint> rectangleAnchor_;
+    GridPoint rectangleCaret_{};
+    std::vector<Range> rectangleBase_;
+    std::vector<GridBox> retainedRectangles_;
+    bool rectangleGrab_{};
+    bool keyboardRectangle_{};
+    bool movingRectangleAnchor_{};
+    struct DoubleClick {
+        POINT point;
+        std::size_t paragraph;
+        ULONGLONG time;
+    };
+    std::optional<DoubleClick> paragraphDoubleClick_;
+    bool wrapGrab_{};
+    LONG wrapAnchor_{};
+    struct TextDrag {
+        std::vector<Range> ranges;
+        POINT press;
+        bool moving{};
+        bool copy{};
+    };
+    struct TextDrop {
+        Offset offset{};
+        std::size_t page{};
+        std::size_t row{};
+        bool operator==(const TextDrop&) const = default;
+    };
+    std::optional<TextDrag> textDrag_;
+    std::optional<TextDrop> textDrop_;
+    POINT dropPointer_{};
+    bool externalDrop_{};
+    bool dropRegistered_{};
+    std::optional<int> verticalGoal_;
+    bool caretOn_{true};
+    bool overtyping_{};
+    bool overtypeInput_{};
+    std::optional<wchar_t> pendingSurrogate_;
+    bool zoomGrab_{};
+    int zoomWheelRemainder_{};
+    bool marginGrab_{};
+    int marginAnchor_{};
+
+    struct PlainLayout {
+        std::vector<Range> rows;
+        std::vector<bool> hyphens;
+        int width{};
+    } plain_;
+    struct Placement {
+        TextGrid grid;
+        GridOrigin position;
+        GridMode mode{GridMode::fill};
+        std::vector<Range> placed;
+        std::optional<Offset> firstExtension;
+        Projection view;
+        std::vector<Range> lines;
+        PlainLayout plain;
+        std::vector<Page> pages;
+        Spread spread;
+        std::optional<GridOrigin> grab;
+    };
+    std::optional<Placement> placement_;
+
+    struct Scrollbar {
+        RECT track{};
+        RECT thumb{};
+        int offset{};
+        int limit{};
+    };
+    struct ScrollGrab {
+        bool horizontal{};
+        int anchor{};
+    };
+    std::optional<ScrollGrab> scrollGrab_;
+    std::vector<SectionKey> folded_;
+    std::optional<SectionKey> sectionCycle_;
+    std::optional<SectionKey> pendingSectionClick_;
+    Projection projection_;
+    std::size_t projectionRevision_{};
+    Projection otherProjection_;
+    std::size_t otherProjectionRevision_{};
+    std::vector<Page> printed_;
+    std::size_t printRevision_{};
+    std::wstring inputText_;
+    Range inputRange_;
+    std::size_t inputPage_{};
+    bool inputPaged_{};
+
+    std::wstring taskLabel_;
+    std::atomic<int> taskProgress_{-1};
+    bool busy() const { return !taskLabel_.empty(); }
+    void runTask(std::wstring label, const std::function<void(const Progress&)>& work);
+
+    Document document_;
+    TextFormat format_;
+    std::filesystem::path path_;
+    std::filesystem::path ini_;
+    Settings settings_;
+    bool dark_{};
+    Range countedSelection_;
+    std::size_t countedRevision_{};
+    Document::SelectionStats selectionStats_{};
+    std::size_t selectedPages_{};
+    std::size_t countedPageRevision_{};
+    Range countedPageSelection_;
+    std::vector<Page> foldedPages_;
+    const std::vector<Page>& pages() const { return projection_.folds.empty() ? printed_ : foldedPages_; }
+    std::size_t activePage_{};
+    std::optional<std::size_t> activeRow_;
+    std::size_t structureLevel_{1};
+    std::optional<std::size_t> keyboardMoveLevel_;
+    bool synchronizing_{};
+    bool editing_{};
+    bool composing_{};
+    std::wstring composition_;
+    bool extendedSelection_{};
+    bool selectionBackward_{};
+    bool settingWarning_{};
+    bool settingsPending_{};
+    Range before_{};
+    bool hasBefore_{};
+    ULONGLONG lastEdit_{};
+    Offset lastCaret_{};
+    bool typing_{};
+
+    bool maximized_{};
+    bool cleanMode_{};
+    bool changingWindowMode_{};
+    enum class Popup { none, app, window, section, workspace, placement };
+    Popup popup_{Popup::none};
+    struct BarAnimation {
+        double progress{1.0};
+        double from{1.0};
+        double goal{1.0};
+        ULONGLONG transition{};
+        ULONGLONG lastHover{};
+        bool locked{true};
+    } headerAnimation_, statusAnimation_;
+    WINDOWPLACEMENT savedWindow_{};
+    HeaderPart hotPart_{HeaderPart::none};
+    HeaderPart pressedPart_{HeaderPart::none};
+    std::optional<POINT> captionPress_;
+    struct Resize {
+        RECT bounds;
+        POINT anchor;
+        LRESULT edge;
+    };
+    std::optional<Resize> resize_;
+    bool rolled_{};
+    int expandedHeight_{};
+    int rollFrom_{};
+    ULONGLONG rollStarted_{};
+
+    struct Drag {
+        struct RowMotion {
+            Range text;
+            bool marker{};
+            int originX{};
+            double fromX{};
+            int targetX{};
+            int origin{};
+            double from{};
+            int target{};
+            bool hyphen{};
+        };
+        bool moved{};
+        bool higherHandle{};
+        SectionKey section;
+        std::size_t from{};
+        std::size_t destination{};
+        std::size_t pendingDestination{};
+        POINT origin{};
+        POINT pointer{};
+        Offset grabbedSource{};
+        std::vector<Page> pages;
+        Spread spread;
+        std::vector<Page> targetPages;
+        Spread targetSpread;
+        std::size_t rowCount{};
+        ULONGLONG lastTick{};
+        double scrollRemainder{};
+        bool compact{};
+        bool paragraphDrops{};
+        bool controlDown{};
+        bool shiftDown{};
+        bool settling{};
+        bool dropped{};
+        POINT snapFrom{};
+        POINT snapTo{};
+        POINT heldOrigin{};
+        POINT grabOffset{};
+        int placeholderHeight{};
+        int floatingWidth{};
+        std::vector<RECT> placeholders;
+        std::vector<Range> groups;
+        std::vector<POINT> targets;
+        std::vector<RowMotion> rows;
+        std::vector<std::size_t> paintOrder;
+        struct FloatingRow { std::size_t index; int y; };
+        std::vector<FloatingRow> floatingRows;
+        std::optional<MovePreview> preview;
+        Projection view;
+        ULONGLONG transition{};
+        ULONGLONG snapStarted{};
+    };
+    std::optional<Drag> drag_;
+
+    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK surfaceProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK editProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                    UINT_PTR subclass, DWORD_PTR data);
+    static INT_PTR CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static INT_PTR CALLBACK structureProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+
+    LRESULT windowMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT headerMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT statusMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT editMessage(UINT message, WPARAM wParam, LPARAM lParam);
+
+    int scale(int pixels) const { return MulDiv(pixels, static_cast<int>(dpi_), 96); }
+    int canvasTop() const { return scale(titleHeight); }
+    int pageUnit(int pixels) const;
+    LRESULT resizeHit(POINT screen) const;
+    void beginResize(LRESULT edge, POINT screen);
+    void resizeTo(POINT screen);
+    void endResize();
+    void minimize();
+    void toggleRoll();
+    void animateRoll();
+    const Palette& palette() const { return dark_ ? dark : light; }
+    int interfaceFadeRadius() const { return scale(settings_.fadeRadius); }
+    void initialize();
+    void updateFonts();
+    void layout();
+    void layoutWorkspace();
+    void layoutViewport();
+    Spread arrangePages(const std::vector<Page>& pages, int available) const;
+    const Spread& visibleSpread() const;
+    std::size_t firstVisiblePage(const Spread& spread) const;
+    void updateTitle();
+    void updateIndicators();
+    void updateTheme();
+    void applyThemePreference();
+    void saveSettings();
+    void configureEdit();
+    void updatePlainLayout();
+    POINT scrollPosition() const;
+    Scrollbar scrollbar(bool horizontal) const;
+    void scrollTo(bool horizontal, int offset);
+    void scrollTo(POINT position);
+    bool scrollPress(POINT point);
+    void scrollDrag(POINT point);
+    void drawScrollbars(HDC dc);
+    void drawScrollSelection(HDC dc, const Scrollbar& bar) const;
+    void registerTextDrops();
+    void revokeTextDrops();
+    bool beginTextDrag(POINT point);
+    void moveTextDrag(POINT point);
+    void finishTextDrag(POINT point, bool drop);
+    bool previewTextDrop(POINT point, std::span<const Range> source = {}, bool copy = false);
+    void clearTextDrop();
+    void textDragTick();
+    void drawTextDrop(HDC dc) const;
+    LRESULT wheel(UINT message, WPARAM wParam, LPARAM lParam);
+    RECT pageRect(std::size_t index) const;
+    RECT pageBody(std::size_t index) const;
+    RECT paperBody(RECT sheet) const;
+    std::optional<std::size_t> pageUnder(POINT point) const;
+    std::optional<std::size_t> textUnder(POINT point) const;
+    RECT statusButton() const;
+    RECT zoomTrack() const;
+    RECT zoomReset() const;
+    RECT zoomStep(bool increase) const;
+    void changeZoom(int zoom, bool persist = true, std::optional<POINT> pointer = std::nullopt);
+    void stepZoom(int steps, std::optional<POINT> pointer = std::nullopt);
+    POINT caretAt(Offset source, std::optional<std::size_t> affinity = std::nullopt) const;
+    void resetCaretBlink();
+    void scrollSelection();
+    struct PageHit { Offset offset; std::size_t row; };
+    PageHit offsetAt(POINT point, std::size_t page) const;
+    void extendPageSelection(POINT point);
+    int measureGlyph(HDC dc, std::wstring_view glyph) const;
+    std::vector<int> textPositions(std::wstring_view line, HDC target = nullptr) const;
+    std::vector<int> textPositions(std::wstring_view line, HDC target, double zoom) const;
+    int marginOffset() const;
+    int plainTop() const;
+    RECT plainBody() const;
+    std::size_t plainLineAt(Offset display) const;
+    std::size_t lineAtY(int y, int top, std::size_t count) const;
+    RECT marginGrip() const;
+    RECT wrapGrip() const;
+    int wrapColumns() const;
+    void moveWrapGrip(POINT point);
+    PlainLayout makePlainLayout(std::wstring_view text, std::span<const Range> lines) const;
+    const PlainLayout& visiblePlain() const;
+    const std::vector<Page>& visiblePages() const;
+    GridPoint gridHit(POINT point) const;
+    Offset gridOffset(GridPoint point) const;
+    std::vector<Range> selectionRanges() const;
+    bool hasSelection() const;
+    void clearMultipleSelection();
+    void setMultipleSelection(Range active);
+    void beginRectangle(GridPoint point, bool additive);
+    void setRectangle(GridPoint point, bool moveAnchor = false);
+    bool rectangleKey(UINT key, unsigned modifiers);
+    void finishRectangle();
+    bool rectangleActive() const;
+    std::optional<GridBox> selectedBox() const;
+    std::vector<GridBox> selectedBoxes() const;
+    void retainSelectionForClick();
+    POINT gridScreen(GridPoint point) const;
+    void drawRectangleShade(HDC dc, Range row, int x, int y, int height) const;
+    void drawVirtualRectangle(HDC dc) const;
+    bool selectParagraphOnThirdClick(POINT point);
+    void indent(bool increase);
+    void replaceSelected(std::wstring_view text);
+    GridCopy copySelection(std::span<const Range> ranges, bool includeRectangles = true) const;
+    bool writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles = true);
+    void applyGridEdit(Snapshot snapshot, bool remapFolds = true);
+    void startPlacement();
+    void refreshPlacement();
+    void movePlacement(GridOrigin position, bool reveal = false);
+    GridOrigin placementHit(POINT point) const;
+    POINT placementScreen(GridOrigin point) const;
+    void openPlacementMenu(POINT point);
+    bool placementPress(POINT point);
+    void placementDrag(POINT point);
+    struct PlacementSlice {
+        RECT bounds, solid;
+        Offset gridRow{};
+        std::ptrdiff_t first{}, last{}, visualColumn{};
+        LONG textLeft{};
+    };
+    std::vector<PlacementSlice> placementSlices() const;
+    bool placementContains(POINT point) const;
+    void drawPlacement(HDC dc) const;
+    bool resolvePlacement();
+    void finishPlacement(bool apply);
+    void openWorkspaceMenu(POINT point);
+    std::size_t pageAt(Offset offset) const;
+    std::vector<Page> makePages(std::wstring_view text) const;
+    const std::vector<Page>& printedPages();
+
+    void renderHeader();
+    void renderStatus();
+    void renderWorkspace();
+    void drawPage(HDC dc, std::size_t index, const Page& page);
+    void drawRows(HDC dc, const RECT& body, std::size_t count, const Page* page);
+    RECT caretBox() const;
+    void drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,
+                          std::span<const Range> selected = {}, bool hyphen = false) const;
+    void repaintGutter();
+    void drawHandles(HDC dc);
+    void drawDrag(HDC dc, bool floating);
+    void repaintHandles();
+    void refreshProjection();
+    void invalidateFolds();
+    Projection makeProjection(std::wstring_view text, const std::vector<Range>& folds,
+                              const std::vector<Page>* printed = nullptr) const;
+    std::vector<Range> foldedSections() const;
+    std::optional<SectionKey> foldedKey(const Projection::Fold& fold) const;
+    std::optional<SectionKey> foldedKey(Range section) const;
+    void openFoldMenu(POINT point);
+    void toggleFoldAt(SectionKey key);
+    bool canFold(Range section) const;
+    struct Handle { std::size_t paragraph, page; bool higher; RECT icon; };
+    SectionKey handleKey(const Handle& handle) const;
+    void clearSectionCycle();
+    void cancelSectionClick();
+    void selectHandle(SectionKey key, bool higher);
+    void applySectionClick();
+    std::vector<Handle> visibleHandles() const;
+    RECT handleHighlight(Range section, std::size_t page, bool higher) const;
+    HeaderPart headerPart(POINT point) const;
+    RECT headerButton(HeaderPart part) const;
+    void openMenu();
+    void openWindowMenu(POINT point);
+    HMENU createMenu(HBRUSH brush) const;
+    void addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled = true, bool checked = false) const;
+    void measureMenu(MEASUREITEMSTRUCT& item) const;
+    void drawMenu(const DRAWITEMSTRUCT& item) const;
+    void headerCommand(HeaderPart part);
+    void animateBar(bool bottom);
+    void positionChrome();
+    void paintChrome();
+    void positionBar(HWND bar, int height, bool bottom, bool autoHide, const BarAnimation& animation);
+    void updateBar(BarAnimation& animation, bool active, bool heldOpen, double proximity, ULONGLONG now);
+    void setCleanMode(bool enabled);
+    void refreshChrome();
+    void toggleMaximize();
+
+    void reset(std::wstring text = {}, std::filesystem::path file = {}, TextFormat format = {}, std::vector<Page> printed = {});
+    void openFile(const std::filesystem::path& file);
+    bool save(bool chooseFile);
+    bool confirmClose();
+    bool run(Action action);
+    bool shortcut(UINT key);
+    void switchView();
+    void moveCurrent(int step, bool fromDialog = false);
+    void commitMove(MovePreview move);
+    void print(bool exportPdf);
+    void copy(bool cut, std::optional<Range> section = std::nullopt);
+    void paste(std::optional<Range> section = std::nullopt, bool oneLine = false);
+
+    Range editSelection() const;
+    void captureSelection();
+    void applyEdit();
+    std::wstring editText() const;
+    Offset inputToDisplay(Offset offset) const;
+    void syncInput(Range display, Offset caret);
+    void setEditText(std::wstring_view text);
+    void synchronize(bool showCaret = true, std::optional<std::size_t> preferredPage = std::nullopt,
+                     std::optional<std::size_t> preferredRow = std::nullopt);
+    void positionComposition();
+    void select(Range range, bool showCaret = true);
+    void selectText(Range range);
+    void replace(Range span, std::wstring_view text, bool consecutive = false, std::optional<std::size_t> preferredPage = std::nullopt);
+    Range overtypeSpan(Range span, std::wstring_view inserted) const;
+    bool pageKey(UINT key, unsigned modifiers);
+    void clickPage(POINT point);
+
+    RECT gutter(std::size_t page, bool higher) const;
+    std::optional<Handle> handleAt(POINT point, const std::vector<Handle>& handles) const;
+    std::optional<Handle> handleAt(POINT point) const;
+    void beginDrag(const Handle& handle, POINT point);
+    void dragTo(POINT point);
+    void startDragAnimation();
+    void retargetDrag(std::size_t destination);
+    void rebuildDrag(bool compact);
+    bool refreshDragModifiers();
+    void completeDrag();
+    struct CanvasRow { Range text; POINT origin; bool hyphen{}; };
+    std::vector<CanvasRow> canvasRows(const Projection& projection,
+                                     const std::vector<Page>& pages, const Spread& spread) const;
+    POINT rowPoint(const std::vector<CanvasRow>& rows, Offset offset) const;
+    std::vector<Range> dragSections(const MovePreview* move) const;
+    double dragProgress() const;
+    void dragTick();
+    void finishDrag(bool commit);
+};
+
+} // namespace slate

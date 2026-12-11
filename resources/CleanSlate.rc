@@ -1,0 +1,83 @@
+#include <windows.h>
+#include "resource.h"
+
+IDI_CLEANSLATE ICON "CleanSlate.ico"
+1 RT_MANIFEST "CleanSlate.manifest"
+1 VERSIONINFO
+FILEVERSION 0,5,2,0
+PRODUCTVERSION 0,5,2,0
+FILEFLAGSMASK 0x3fL
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "CleanSlate Plain Text Editor"
+            VALUE "FileVersion", "0.5.2"
+            VALUE "InternalName", "CleanSlate"
+            VALUE "OriginalFilename", "CleanSlate.exe"
+            VALUE "ProductName", "CleanSlate"
+            VALUE "ProductVersion", "0.5.2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 394, 346
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "CleanSlate Settings"
+FONT 9, "Segoe UI"
+BEGIN
+    GROUPBOX "Appearance", -1, 7, 7, 181, 128
+    LTEXT "Clean mode animation", -1, 15, 21, 86, 12
+    COMBOBOX IDC_HEADER, 100, 19, 80, 63, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT "Theme", -1, 15, 40, 85, 12
+    COMBOBOX IDC_THEME, 100, 38, 80, 63, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT "Interface fade-in radius (12-240)", -1, 15, 59, 127, 12
+    EDITTEXT IDC_FADE_RADIUS, 142, 56, 38, 13, ES_NUMBER | WS_TABSTOP
+    LTEXT "Hide delay (seconds)", -1, 15, 78, 123, 12
+    EDITTEXT IDC_CHROME_DELAY, 142, 75, 38, 13, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Fade duration (seconds)", -1, 15, 97, 123, 12
+    EDITTEXT IDC_CHROME_FADE, 142, 94, 38, 13, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "UI opacity (0.1-1.0)", -1, 15, 116, 123, 12
+    EDITTEXT IDC_CHROME_OPACITY, 142, 113, 38, 13, ES_AUTOHSCROLL | WS_TABSTOP
+    GROUPBOX "Clean mode", -1, 7, 141, 181, 78
+    AUTOCHECKBOX "Hide window header in clean mode", IDC_HIDE_HEADER, 15, 154, 166, 12
+    AUTOCHECKBOX "Hide status bar in clean mode", IDC_HIDE_STATUS, 15, 169, 166, 12
+    AUTOCHECKBOX "Enter clean mode when maximized", IDC_CLEAN_MAXIMIZE, 15, 184, 166, 12
+    AUTOCHECKBOX "Default to clean mode", IDC_DEFAULT_CLEAN, 15, 199, 166, 12
+    GROUPBOX "Workspace", -1, 7, 225, 181, 58
+    LTEXT "Page spread side padding (4-96)", -1, 15, 237, 127, 12
+    EDITTEXT IDC_PAGE_PADDING, 142, 234, 38, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Always show paragraph and section handles", IDC_SHOW_HANDLES, 15, 251, 166, 12
+    AUTOCHECKBOX "Wrap lines in Plain view", IDC_WRAP, 15, 266, 166, 12
+    GROUPBOX "Selection counts in status bar", -1, 7, 289, 181, 40
+    AUTOCHECKBOX "Characters", IDC_COUNT_CHARACTERS, 15, 300, 55, 12
+    AUTOCHECKBOX "Words", IDC_COUNT_WORDS, 75, 300, 46, 12
+    AUTOCHECKBOX "Lines", IDC_COUNT_LINES, 128, 300, 46, 12
+    AUTOCHECKBOX "Paragraphs", IDC_COUNT_PARAGRAPHS, 15, 314, 57, 12
+    AUTOCHECKBOX "Pages", IDC_COUNT_PAGES, 75, 314, 46, 12
+    GROUPBOX "Keyboard shortcuts", -1, 197, 7, 190, 262
+    LTEXT "Use Ctrl, Alt, and Shift. Leave a field blank to disable its shortcut.", -1, 205, 20, 174, 24
+    PUSHBUTTON "Reset shortcuts", IDC_RESET_KEYS, 205, 247, 74, 14
+    DEFPUSHBUTTON "Save", IDOK, 278, 314, 51, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 335, 314, 51, 14
+END
+
+IDD_STRUCTURE DIALOGEX 0, 0, 246, 78
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Move Structure"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Level", -1, 10, 12, 72, 12
+    COMBOBOX IDC_LEVEL, 85, 10, 150, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "", IDC_STRUCTURE_INFO, 10, 30, 226, 14
+    PUSHBUTTON "Move up", IDC_MOVE_UP, 68, 55, 52, 14
+    PUSHBUTTON "Move down", IDC_MOVE_DOWN, 125, 55, 55, 14
+    DEFPUSHBUTTON "Close", IDCANCEL, 185, 55, 50, 14
+END

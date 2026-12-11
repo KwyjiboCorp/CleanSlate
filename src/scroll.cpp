@@ -1,0 +1,265 @@
+#include "editor.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace slate {
+
+Editor::PlainLayout Editor::makePlainLayout(std::wstring_view text, std::span<const Range> lines) const {
+    PlainLayout layout;
+    if (settings_.wrap) {
+        const auto wrapped = wrapLines(text, lines, wrapColumns());
+        layout.rows.reserve(wrapped.size());
+        layout.hyphens.reserve(wrapped.size());
+        for (const auto& [source, hyphen] : wrapped) {
+            layout.rows.push_back(source);
+            layout.hyphens.push_back(hyphen);
+        }
+        layout.width = wrapColumns() * std::max(1, asciiAdvance_);
+        return layout;
+    }
+
+    layout.rows.assign(lines.begin(), lines.end());
+    const auto dc = GetDC(workspace_);
+    const auto font = SelectObject(dc, measureFont_);
+    const int tab = 4 * std::max(1, measureGlyph(dc, L" "));
+    for (const auto row : layout.rows) {
+        int width = 0;
+        const auto line = segment(text, row);
+        if (asciiAdvance_ > 0 && std::all_of(line.begin(), line.end(), [](wchar_t unit) { return L' ' <= unit && unit <= L'~'; })) {
+            layout.width = std::max(layout.width, static_cast<int>(row.length()) * asciiAdvance_);
+            continue;
+        }
+        for (auto part = row.start; part < row.end;) {
+            const auto next = nextGlyph(text, part);
+            width += text[part] == L'\t' ? tab - width % tab : measureGlyph(dc, text.substr(part, next - part));
+            part = next;
+        }
+        layout.width = std::max(layout.width, width);
+    }
+    SelectObject(dc, font);
+    ReleaseDC(workspace_, dc);
+    return layout;
+}
+
+void Editor::updatePlainLayout() {
+    plain_ = projection_.folds.empty() ? makePlainLayout(projection_.text, document_.lines())
+        : makePlainLayout(projection_.text, logicalRows(projection_.text));
+}
+
+int Editor::wrapColumns() const {
+    return settings_.wrapColumns ? settings_.wrapColumns : std::max(1, (paperWidth - 2 * paperMargin) / std::max(1, asciiAdvance_));
+}
+
+RECT Editor::wrapGrip() const {
+    if (settings_.paged || !settings_.wrap) return {};
+    const auto x = plainBody().left + pageUnit(wrapColumns() * std::max(1, asciiAdvance_)) + scale(gutterWidth);
+    return {x - scale(4), canvasTop(), x + scale(5), canvasHeight_};
+}
+
+void Editor::moveWrapGrip(POINT point) {
+    const auto columns = std::clamp(static_cast<int>(std::lround((point.x - wrapAnchor_ - plainBody().left - scale(gutterWidth)) /
+        (pageScale_ * std::max(1, asciiAdvance_)))), 1, 100000);
+    if (columns == wrapColumns()) return;
+    settings_.wrapColumns = columns;
+    updatePlainLayout();
+    layoutViewport();
+    repaintGutter();
+}
+
+POINT Editor::scrollPosition() const { return viewportScroll_; }
+
+Editor::Scrollbar Editor::scrollbar(bool horizontal) const {
+    const auto position = scrollPosition();
+    const int viewport = horizontal ?
+        canvasWidth_ - (settings_.paged ? 0 : marginOffset() + scale(gutterWidth + 26)) : canvasHeight_;
+    int extent{};
+    if (settings_.paged) {
+        const auto& spread = visibleSpread();
+        extent = horizontal ? spread.width : spread.height;
+    } else if (horizontal) {
+        extent = pageUnit(visiblePlain().width) + scale(settings_.wrap ? gutterWidth + 5 : 3);
+    } else {
+        const auto rows = drag_ && drag_->moved ? drag_->rowCount : visiblePlain().rows.size();
+        extent = pageUnit(static_cast<int>(rows) * paperLine) + plainTop() + scale(3);
+    }
+
+    if (placement_) {
+        const auto head = placementScreen(placement_->position);
+        const auto right = head.x + viewportScroll_.x +
+            pageUnit(static_cast<int>(placement_->grid.width) * std::max(1, asciiAdvance_));
+        const auto bottom = head.y + viewportScroll_.y + plainLine_;
+        if (horizontal && !settings_.paged) {
+            const auto bodyLeft = plainBody().left + viewportScroll_.x;
+            extent = std::max(extent, static_cast<int>(right - bodyLeft) + scale(10));
+        } else if (!horizontal) {
+            extent = std::max(extent, static_cast<int>(bottom) + scale(10));
+        }
+    }
+
+    if (rectangleActive()) {
+        const auto corner = gridBox(*rectangleAnchor_, rectangleCaret_).last;
+        const auto virtualEnd = gridScreen(corner);
+        if (horizontal) {
+            const int bodyLeft = settings_.paged ? 0 : static_cast<int>(plainBody().left + viewportScroll_.x);
+            extent = std::max(extent, static_cast<int>(virtualEnd.x + viewportScroll_.x) - bodyLeft + scale(20));
+        } else {
+            extent = std::max(extent, static_cast<int>(virtualEnd.y + viewportScroll_.y) + plainLine_ + scale(10));
+        }
+    }
+
+    Scrollbar bar;
+    bar.limit = std::max(0, extent - std::max(0, viewport));
+    bar.offset = std::clamp(static_cast<int>(horizontal ? position.x : position.y), 0, bar.limit);
+    if (!bar.limit || viewport <= 0 || !(horizontal ? horizontalBar_ : verticalBar_)) return bar;
+
+    const int inset = scale(10);
+    const int trackWidth = scale(scrollbarGutter - 7);
+    bar.track = horizontal
+        ? RECT{settings_.paged ? scale(10) : marginOffset() + scale(gutterWidth), canvasHeight_, canvasWidth_ - inset, canvasHeight_ + trackWidth}
+        : RECT{canvasWidth_, canvasTop() + inset, canvasWidth_ + trackWidth, canvasHeight_ - inset};
+    const int length = horizontal ? bar.track.right - bar.track.left : bar.track.bottom - bar.track.top;
+    if (length <= 0) return {};
+    const int leadingPad = horizontal ? 0 : canvasTop();
+    const int thumbLength = std::clamp(MulDiv(length, viewport - leadingPad, extent - leadingPad), std::min(scale(29), length), length);
+    const int leading = MulDiv(length - thumbLength, bar.offset, bar.limit);
+    bar.thumb = bar.track;
+    if (horizontal) {
+        bar.thumb.left += leading;
+        bar.thumb.right = bar.thumb.left + thumbLength;
+    } else {
+        bar.thumb.top += leading;
+        bar.thumb.bottom = bar.thumb.top + thumbLength;
+    }
+    return bar;
+}
+
+void Editor::scrollTo(POINT position) {
+    position.x = std::clamp<LONG>(position.x, 0, scrollbar(true).limit);
+    position.y = std::clamp<LONG>(position.y, 0, scrollbar(false).limit);
+    if (viewportScroll_.x == position.x && viewportScroll_.y == position.y) return;
+    viewportScroll_ = position;
+    positionComposition();
+    repaintGutter();
+}
+
+void Editor::scrollTo(bool horizontal, int offset) {
+    auto position = viewportScroll_;
+    if (horizontal) position.x = offset;
+    else position.y = offset;
+    scrollTo(position);
+}
+
+bool Editor::scrollPress(POINT point) {
+    for (const bool horizontal : {false, true}) {
+        const auto bar = scrollbar(horizontal);
+        if (!PtInRect(&bar.track, point)) continue;
+        const int leading = horizontal ? bar.thumb.left : bar.thumb.top;
+        const int coordinate = horizontal ? point.x : point.y;
+        const int thumb = horizontal ? bar.thumb.right - bar.thumb.left : bar.thumb.bottom - bar.thumb.top;
+        scrollGrab_ = ScrollGrab{horizontal, PtInRect(&bar.thumb, point) ? coordinate - leading : thumb / 2};
+        SetCapture(workspace_);
+        scrollDrag(point);
+        return true;
+    }
+    return false;
+}
+
+void Editor::scrollDrag(POINT point) {
+    const auto& grab = *scrollGrab_;
+    const auto bar = scrollbar(grab.horizontal);
+    const int coordinate = grab.horizontal ? point.x : point.y;
+    const int start = grab.horizontal ? bar.track.left : bar.track.top;
+    const int travel = grab.horizontal ?
+        (bar.track.right - bar.track.left) - (bar.thumb.right - bar.thumb.left) :
+        (bar.track.bottom - bar.track.top) - (bar.thumb.bottom - bar.thumb.top);
+    if (travel > 0) scrollTo(grab.horizontal, MulDiv(coordinate - start - grab.anchor, bar.limit, travel));
+}
+
+LRESULT Editor::wheel(UINT message, WPARAM wParam, LPARAM lParam) {
+    if (scrollGrab_ || (drag_ && drag_->settling)) return 0;
+    if (!drag_ && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)) {
+        zoomWheelRemainder_ += GET_WHEEL_DELTA_WPARAM(wParam);
+        const auto steps = zoomWheelRemainder_ / WHEEL_DELTA;
+        zoomWheelRemainder_ %= WHEEL_DELTA;
+        if (steps) {
+            POINT pointer{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(workspace_, &pointer);
+            stepZoom(steps, pointer);
+        }
+        return 0;
+    }
+    zoomWheelRemainder_ = 0;
+    const bool across = message == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT);
+    UINT units = 3;
+    SystemParametersInfoW(across ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &units, 0);
+    const int amount = units == WHEEL_PAGESCROLL ? canvasHeight_ - canvasTop()
+        : static_cast<int>(units) * (across ? advance_ : plainLine_);
+    const auto bar = scrollbar(across);
+    const int direction = message == WM_MOUSEHWHEEL ? 1 : -1;
+    scrollTo(across, bar.offset + direction * amount * GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+    if (drag_) dragTo(drag_->pointer);
+    return 0;
+}
+
+void Editor::drawScrollbars(HDC dc) {
+    const auto colors = palette();
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    ScreenToClient(workspace_, &pointer);
+    for (const bool horizontal : {false, true}) {
+        const auto bar = scrollbar(horizontal);
+        if (IsRectEmpty(&bar.track) || IsRectEmpty(&bar.thumb)) continue;
+        const bool active = scrollGrab_ && scrollGrab_->horizontal == horizontal;
+        const bool hot = active || PtInRect(&bar.track, pointer);
+        auto track = bar.track;
+        auto thumb = bar.thumb;
+        const int inset = scale(hot ? 3 : 5);
+        InflateRect(&track, horizontal ? 0 : -inset, horizontal ? -inset : 0);
+        InflateRect(&thumb, horizontal ? 0 : -inset, horizontal ? -inset : 0);
+        if (hot) roundRect(dc, track, scale(8), colors.line);
+        if (!horizontal) drawScrollSelection(dc, bar);
+        roundRect(dc, thumb, scale(8), active ? colors.accent : hot ? colors.muted : colors.hover);
+    }
+}
+
+void Editor::drawScrollSelection(HDC dc, const Scrollbar& bar) const {
+    const auto selection = document_.selection();
+    if (!selection.length() || (drag_ && drag_->moved)) return;
+    const auto from = projection_.toDisplay(selection.start);
+    const auto through = projection_.toDisplay(selection.end - 1);
+    int start{}, end{};
+    if (settings_.paged) {
+        const auto first = pageAt(from);
+        const auto last = pageAt(through);
+        const auto bounds = [&](std::size_t page, std::size_t row) -> int {
+            return spread_.sheets[page].top + pageUnit(paperMargin) + pageUnit(static_cast<int>(row) * paperLine);
+        };
+        start = bounds(first, pages()[first].rowAt(from));
+        end = bounds(last, pages()[last].rowAt(through) + 1);
+        // Pages next to one another share vertical space on the scrollbar.
+        if (last > first) {
+            start = std::min(start, bounds(first + 1, 0));
+            const auto firstOnLastRow = last - last % spread_.columns;
+            for (auto page = std::max(first, firstOnLastRow); page < last; ++page)
+                end = std::max(end, bounds(page, pages()[page].rows.size()));
+            if (firstOnLastRow > first) {
+                const auto previous = firstOnLastRow - 1;
+                end = std::max(end, bounds(previous, pages()[previous].rows.size()));
+            }
+        }
+    } else {
+        start = plainTop() + pageUnit(static_cast<int>(plainLineAt(from)) * paperLine);
+        end = plainTop() + pageUnit(static_cast<int>(plainLineAt(through) + 1) * paperLine);
+    }
+    const int height = bar.track.bottom - bar.track.top;
+    const int extent = canvasHeight_ - canvasTop() + bar.limit;
+    const int thickness = std::min(height, scale(2));
+    const int top = bar.track.top + std::clamp(MulDiv(height, start - canvasTop(), extent), 0, height - thickness);
+    const int bottom = std::clamp(static_cast<int>(bar.track.top) + MulDiv(height, end - canvasTop(), extent),
+        top + thickness, static_cast<int>(bar.track.bottom));
+    const auto x = bar.track.left + scale(1);
+    fill(dc, {x, top, x + scale(2), bottom}, palette().selection);
+}
+
+} // namespace slate

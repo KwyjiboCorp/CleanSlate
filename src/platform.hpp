@@ -1,0 +1,118 @@
+#pragma once
+
+#include "document.hpp"
+
+#include <windows.h>
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace slate {
+
+enum class Action {
+    newFile, open, save, saveAs, print, pdf,
+    undo, redo, cut, copy, paste, pasteInline, pastePlace, selectAll, erase, indent, outdent, properties,
+    view, structure, moveUp, moveDown,
+    emDash, enDash, nbsp, settings, close, count
+};
+
+struct Chord {
+    unsigned modifiers{};
+    UINT key{};
+    friend bool operator==(const Chord&, const Chord&) = default;
+};
+
+inline constexpr unsigned control = 1;
+inline constexpr unsigned alt = 2;
+inline constexpr unsigned shift = 4;
+inline constexpr auto actionCount = static_cast<std::size_t>(Action::count);
+inline constexpr std::size_t index(Action action) { return static_cast<std::size_t>(action); }
+
+struct Command {
+    const wchar_t* name;
+    const wchar_t* label;
+    Chord shortcut;
+    bool configurable;
+};
+extern const std::array<Command, actionCount> commands;
+
+enum class HeaderAnimation { gradual, fade, slide };
+enum class SelectionCount : std::size_t { characters, words, lines, paragraphs, pages, count };
+inline constexpr auto selectionCount = static_cast<std::size_t>(SelectionCount::count);
+inline constexpr int defaultFadeRadius = 160;
+inline constexpr int minFadeRadius = 12;
+inline constexpr int maxFadeRadius = 240;
+
+struct Settings {
+    bool dark{};
+    bool systemTheme{};
+    bool paged{};
+    bool wrap{};
+    int wrapColumns{};
+    HeaderAnimation headerAnimation{HeaderAnimation::gradual};
+    bool pin{};
+    bool showHandles{};
+    bool hideHeader{true};
+    bool hideStatus{};
+    bool cleanOnMaximize{true};
+    bool defaultClean{};
+    int zoom{100};
+    int margin{};
+    int pagePadding{12};
+    int fadeRadius{defaultFadeRadius};
+    int chromeDelayMs{600};
+    int chromeFadeMs{310};
+    int chromeOpacityPercent{80};
+    std::array<bool, selectionCount> selectionCounts{true, true, true, true, true};
+    std::array<Chord, actionCount> keys{};
+    Settings();
+    static Settings load(const std::filesystem::path& path);
+    bool save(const std::filesystem::path& path) const;
+};
+
+std::wstring chordName(Chord chord);
+std::optional<Chord> parseChord(std::wstring text);
+bool matches(Chord chord, UINT key, unsigned modifiers);
+
+enum class Encoding { utf8, utf16LE, utf16BE };
+enum class Newline { crlf, lf, cr };
+struct TextFormat {
+    Encoding encoding{Encoding::utf8};
+    Newline newline{Newline::crlf};
+    bool bom{};
+};
+struct LoadedFile {
+    std::wstring text;
+    TextFormat format;
+};
+
+std::filesystem::path programPath();
+std::optional<std::filesystem::path> fileDialog(HWND owner, bool save, const std::filesystem::path& suggested, bool pdf = false);
+using Progress = std::function<void(int)>;
+LoadedFile readFile(const std::filesystem::path& path, const Progress& progress = {});
+void writeFile(const std::filesystem::path& path, std::wstring_view text, TextFormat format, const Progress& progress = {});
+std::wstring formatLabel(TextFormat format);
+void showError(HWND owner, std::wstring_view title, const std::exception& error);
+std::wstring lineEndings(std::wstring_view text, Newline newline);
+
+HFONT editorFont(int height);
+bool drawTextRow(HDC dc, std::wstring_view row, std::span<const int> positions, int x, int y);
+std::vector<Page> preparePrint(std::wstring_view text);
+struct PrintTarget {
+    HDC dc{};
+    Range pages{};
+    PrintTarget() = default;
+    ~PrintTarget();
+    PrintTarget(const PrintTarget&) = delete;
+    PrintTarget& operator=(const PrintTarget&) = delete;
+    PrintTarget(PrintTarget&& other) noexcept;
+};
+PrintTarget choosePrinter(HWND owner, std::size_t pages);
+void printPages(PrintTarget& target, std::wstring_view title, std::wstring_view text,
+                const std::vector<Page>& pages, const Progress& progress);
+void exportPdf(std::wstring_view title, std::wstring_view text, const std::vector<Page>* prepared,
+               const std::filesystem::path& path, const Progress& progress);
+
+} // namespace slate

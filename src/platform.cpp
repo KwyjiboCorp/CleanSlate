@@ -1,0 +1,457 @@
+#include "platform.hpp"
+
+#include <commdlg.h>
+#include <winspool.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cwctype>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
+
+namespace slate {
+
+const std::array<Command, actionCount> commands{{
+    {L"New", L"New", {control, 'N'}, true},
+    {L"Open", L"Open…", {control, 'O'}, true},
+    {L"Save", L"Save", {control, 'S'}, true},
+    {L"SaveAs", L"Save As…", {control | shift, 'S'}, true},
+    {L"Print", L"Print…", {control, 'P'}, true},
+    {L"PDF", L"Export PDF…", {}, false},
+    {L"Undo", L"Undo", {control, 'Z'}, true},
+    {L"Redo", L"Redo", {control, 'Y'}, true},
+    {L"Cut", L"Cut", {control, 'X'}, false},
+    {L"Copy", L"Copy", {control, 'C'}, false},
+    {L"Paste", L"Paste", {control, 'V'}, false},
+    {L"PasteInline", L"Paste inline", {control | shift, 'V'}, false},
+    {L"PastePlace", L"Paste & Place", {control | alt, 'V'}, false},
+    {L"SelectAll", L"Select All", {control, 'A'}, true},
+    {L"Delete", L"Delete", {0, VK_DELETE}, false},
+    {L"Indent", L"Increase indent", {0, VK_TAB}, false},
+    {L"Outdent", L"Decrease indent", {shift, VK_TAB}, false},
+    {L"Properties", L"Properties", {}, false},
+    {L"View", L"Switch View", {control | shift, 'P'}, true},
+    {L"Structure", L"Move Structure…", {}, false},
+    {L"MoveUp", L"Move Group Up", {control | shift, VK_UP}, true},
+    {L"MoveDown", L"Move Group Down", {control | shift, VK_DOWN}, true},
+    {L"EmDash", L"Em Dash (—)", {control | alt, VK_OEM_MINUS}, true},
+    {L"EnDash", L"En Dash (–)", {control | alt | shift, VK_OEM_MINUS}, true},
+    {L"NonbreakingSpace", L"Nonbreaking Space", {control | shift, VK_SPACE}, true},
+    {L"Settings", L"Settings…", {}, false},
+    {L"Close", L"Exit", {}, false},
+}};
+
+namespace {
+std::wstring trim(const std::wstring& text) {
+    const auto first = text.find_first_not_of(L" \t\r\n");
+    if (first == std::wstring::npos) return {};
+    return text.substr(first, text.find_last_not_of(L" \t\r\n") - first + 1);
+}
+
+const std::array<std::pair<UINT, const wchar_t*>, 13> namedKeys{{
+    {VK_OEM_MINUS, L"-"}, {VK_OEM_PLUS, L"="}, {VK_OEM_COMMA, L","}, {VK_OEM_PERIOD, L"."},
+    {VK_SPACE, L"Space"}, {VK_UP, L"Up"}, {VK_DOWN, L"Down"}, {VK_LEFT, L"Left"},
+    {VK_RIGHT, L"Right"}, {VK_HOME, L"Home"}, {VK_END, L"End"}, {VK_DELETE, L"Delete"}, {VK_TAB, L"Tab"},
+}};
+
+std::wstring lower(std::wstring text) {
+    for (auto& ch : text) ch = static_cast<wchar_t>(std::towlower(ch));
+    return text;
+}
+
+std::wstring fromUtf8(std::string_view bytes) {
+    if (bytes.empty()) return {};
+    if (bytes.size() > static_cast<std::size_t>(INT_MAX)) throw std::runtime_error("File is too large.");
+    const auto length = static_cast<int>(bytes.size());
+    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), length, nullptr, 0);
+    if (!count) throw std::runtime_error("The file is not valid UTF-8 or BOM-marked UTF-16.");
+    std::wstring result(static_cast<std::size_t>(count), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), length, result.data(), count);
+    return result;
+}
+
+std::string toUtf8(std::wstring_view text) {
+    if (text.empty()) return {};
+    if (text.size() > static_cast<std::size_t>(INT_MAX)) throw std::runtime_error("File is too large.");
+    const auto length = static_cast<int>(text.size());
+    const auto count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length, nullptr, 0, nullptr, nullptr);
+    if (!count) throw std::runtime_error("The document contains invalid Unicode.");
+    std::string bytes(static_cast<std::size_t>(count), '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length, bytes.data(), count, nullptr, nullptr);
+    return bytes;
+}
+
+[[noreturn]] void systemError(const char* operation) {
+    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), operation);
+}
+
+void replaceBytes(const std::filesystem::path& path, std::string_view bytes, const Progress& progress = {}) {
+    auto temporary = path;
+    temporary += L".";
+    temporary += std::to_wstring(GetCurrentProcessId());
+    temporary += L"-";
+    temporary += std::to_wstring(GetTickCount64());
+    temporary += L".tmp";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) systemError("Could not create a temporary file");
+    try {
+        const auto total = bytes.size();
+        while (!bytes.empty()) {
+            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size(), 1u << 20));
+            DWORD written = 0;
+            if (!WriteFile(file, bytes.data(), chunk, &written, nullptr) || written != chunk) {
+                systemError("Could not write the file");
+            }
+            bytes.remove_prefix(written);
+            if (progress) progress(150 + static_cast<int>(800.0 * (total - bytes.size()) / total));
+        }
+        if (!FlushFileBuffers(file)) systemError("Could not flush the file");
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            systemError("Could not replace the file");
+        }
+    } catch (...) {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        DeleteFileW(temporary.c_str());
+        throw;
+    }
+}
+
+void checkUtf16(std::wstring_view text) {
+    for (Offset index = 0; index < text.size(); ++index) {
+        const auto unit = text[index];
+        if (unit >= 0xd800 && unit <= 0xdbff) {
+            if (++index == text.size() || text[index] < 0xdc00 || text[index] > 0xdfff) {
+                throw std::runtime_error("The file contains an incomplete UTF-16 surrogate pair.");
+            }
+        } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+            throw std::runtime_error("The file contains an unmatched UTF-16 surrogate.");
+        }
+    }
+}
+
+int CALLBACK fontFound(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM result) {
+    *reinterpret_cast<bool*>(result) = true;
+    return 0;
+}
+
+const wchar_t* editorFamily() {
+    static const auto family = []() -> const wchar_t* {
+        const auto dc = GetDC(nullptr);
+        for (const auto candidate : {L"Courier New", L"Consolas", L"Lucida Console", L"Cascadia Mono", L"Liberation Mono"}) {
+            LOGFONTW filter{};
+            filter.lfCharSet = DEFAULT_CHARSET;
+            lstrcpynW(filter.lfFaceName, candidate, LF_FACESIZE);
+            bool found = false;
+            EnumFontFamiliesExW(dc, &filter, fontFound, reinterpret_cast<LPARAM>(&found), 0);
+            if (found) {
+                ReleaseDC(nullptr, dc);
+                return candidate;
+            }
+        }
+        ReleaseDC(nullptr, dc);
+        return L"Courier";
+    }();
+    return family;
+}
+
+} // namespace
+
+std::wstring chordName(Chord chord) {
+    if (!chord.key) return {};
+    std::wstring name;
+    if (chord.modifiers & control) name += L"Ctrl+";
+    if (chord.modifiers & alt) name += L"Alt+";
+    if (chord.modifiers & shift) name += L"Shift+";
+    for (const auto& [key, label] : namedKeys) {
+        if (key == chord.key) return name + label;
+    }
+    if (chord.key >= VK_F1 && chord.key <= VK_F12) return name + L"F" + std::to_wstring(chord.key - VK_F1 + 1);
+    return name + static_cast<wchar_t>(chord.key);
+}
+
+std::optional<Chord> parseChord(std::wstring text) {
+    text = trim(text);
+    if (text.empty()) return Chord{};
+    Chord chord;
+    for (auto plus = text.find(L'+'); plus != std::wstring::npos; plus = text.find(L'+')) {
+        const auto modifier = lower(trim(text.substr(0, plus)));
+        const unsigned flag = modifier == L"ctrl" ? control : modifier == L"alt" ? alt : modifier == L"shift" ? shift : 0;
+        if (!flag || chord.modifiers & flag) return std::nullopt;
+        chord.modifiers |= flag;
+        text.erase(0, plus + 1);
+    }
+    text = lower(trim(text));
+    if (text.size() == 1 && ((text[0] >= L'a' && text[0] <= L'z') || (text[0] >= L'0' && text[0] <= L'9'))) {
+        chord.key = static_cast<UINT>(std::towupper(text[0]));
+    }
+    for (const auto& [key, label] : namedKeys) {
+        if (text == lower(label)) chord.key = key;
+    }
+    for (UINT key = VK_F1; key <= VK_F12; ++key) {
+        if (text == L"f" + std::to_wstring(key - VK_F1 + 1)) chord.key = key;
+    }
+    if (!chord.key || (!chord.modifiers && (chord.key < VK_F1 || chord.key > VK_F12))) return std::nullopt;
+    return chord;
+}
+
+bool matches(Chord chord, UINT key, unsigned modifiers) {
+    if ((chord.key == VK_OEM_MINUS && key == VK_SUBTRACT) || (chord.key == VK_OEM_PLUS && key == VK_ADD)) key = chord.key;
+    return chord.key != 0 && chord.key == key && chord.modifiers == modifiers;
+}
+
+Settings::Settings() {
+    for (std::size_t i = 0; i < commands.size(); ++i) keys[i] = commands[i].shortcut;
+}
+
+constexpr std::array<std::wstring_view, selectionCount> selectionKeys{
+    L"CountCharacters", L"CountWords", L"CountLines", L"CountParagraphs", L"CountPages"};
+
+Settings Settings::load(const std::filesystem::path& path) {
+    Settings settings;
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return settings;
+    const std::string bytes(std::istreambuf_iterator<char>{input}, {});
+    std::wistringstream lines(fromUtf8(bytes));
+    bool section = false;
+    for (std::wstring line; std::getline(lines, line);) {
+        line = trim(line);
+        if (!line.empty() && line.front() == L'[') {
+            section = line == L"[CleanSlate]";
+            continue;
+        }
+        const auto equals = line.find(L'=');
+        if (!section || equals == std::wstring::npos) continue;
+        const auto name = trim(line.substr(0, equals));
+        const auto value = trim(line.substr(equals + 1));
+        if (name == L"Theme") {
+            settings.systemTheme = value == L"System";
+            settings.dark = value == L"Dark";
+        }
+        else if (name == L"View") settings.paged = value == L"Paged";
+        else if (name == L"Wrap") settings.wrap = value != L"Off";
+        else if (name == L"Header") {
+            if (value == L"Fade") settings.headerAnimation = HeaderAnimation::fade;
+            else if (value == L"Slide") settings.headerAnimation = HeaderAnimation::slide;
+            else settings.headerAnimation = HeaderAnimation::gradual;
+        }
+        else if (name == L"Pin") settings.pin = value == L"On";
+        else if (name == L"ShowHandles") settings.showHandles = value == L"Always";
+        else if (name == L"HideHeaderInCleanMode") settings.hideHeader = value != L"Off";
+        else if (name == L"HideStatusInCleanMode") settings.hideStatus = value == L"On";
+        else if (name == L"CleanOnMaximize") settings.cleanOnMaximize = value != L"Off";
+        else if (name == L"DefaultCleanMode") settings.defaultClean = value == L"On";
+        else if (name == L"Zoom" || name == L"WrapColumns" || name == L"Margin" || name == L"PagePadding" || name == L"InterfaceFadeRadius" ||
+                 name == L"ChromeHideDelayMs" || name == L"ChromeFadeMs" || name == L"ChromeOpacityPercent") {
+            wchar_t* end{};
+            const auto number = std::wcstol(value.c_str(), &end, 10);
+            if (end != value.c_str() && *end == 0) {
+                if (name == L"Zoom") settings.zoom = static_cast<int>(std::clamp(number, 25L, 200L));
+                else if (name == L"WrapColumns") settings.wrapColumns = static_cast<int>(std::clamp(number, 0L, 100000L));
+                else if (name == L"Margin") settings.margin = static_cast<int>(std::clamp(number, 0L, 333L));
+                else if (name == L"PagePadding") settings.pagePadding = static_cast<int>(std::clamp(number, 4L, 96L));
+                else if (name == L"InterfaceFadeRadius")
+                    settings.fadeRadius = static_cast<int>(std::clamp<long>(number, minFadeRadius, maxFadeRadius));
+                else if (name == L"ChromeHideDelayMs") settings.chromeDelayMs = static_cast<int>(std::clamp(number, 0L, 3600000L));
+                else if (name == L"ChromeFadeMs") settings.chromeFadeMs = static_cast<int>(std::clamp(number, 0L, 10000L));
+                else settings.chromeOpacityPercent = static_cast<int>(std::clamp(number, 10L, 100L));
+            }
+        }
+        else {
+            const auto count = std::find(selectionKeys.begin(), selectionKeys.end(), name);
+            if (count != selectionKeys.end()) {
+                settings.selectionCounts[count - selectionKeys.begin()] = value != L"Off";
+                continue;
+            }
+            for (std::size_t i = 0; i < commands.size(); ++i) {
+                if (commands[i].configurable && name == commands[i].name) {
+                    if (const auto parsed = parseChord(value)) settings.keys[i] = *parsed;
+                    break;
+                }
+            }
+        }
+    }
+    return settings;
+}
+
+bool Settings::save(const std::filesystem::path& path) const {
+    std::wstring changes;
+    if (systemTheme) changes += L"Theme=System\r\n";
+    else if (dark) changes += L"Theme=Dark\r\n";
+    if (paged) changes += L"View=Paged\r\n";
+    if (wrap) changes += L"Wrap=On\r\n";
+    if (wrapColumns) changes += L"WrapColumns=" + std::to_wstring(wrapColumns) + L"\r\n";
+    if (headerAnimation == HeaderAnimation::fade) changes += L"Header=Fade\r\n";
+    if (headerAnimation == HeaderAnimation::slide) changes += L"Header=Slide\r\n";
+    if (pin) changes += L"Pin=On\r\n";
+    if (showHandles) changes += L"ShowHandles=Always\r\n";
+    if (!hideHeader) changes += L"HideHeaderInCleanMode=Off\r\n";
+    if (hideStatus) changes += L"HideStatusInCleanMode=On\r\n";
+    if (!cleanOnMaximize) changes += L"CleanOnMaximize=Off\r\n";
+    if (defaultClean) changes += L"DefaultCleanMode=On\r\n";
+    if (zoom != 100) changes += L"Zoom=" + std::to_wstring(zoom) + L"\r\n";
+    if (margin) changes += L"Margin=" + std::to_wstring(margin) + L"\r\n";
+    if (pagePadding != 12) changes += L"PagePadding=" + std::to_wstring(pagePadding) + L"\r\n";
+    if (fadeRadius != defaultFadeRadius) changes += L"InterfaceFadeRadius=" + std::to_wstring(fadeRadius) + L"\r\n";
+    if (chromeDelayMs != 600) changes += L"ChromeHideDelayMs=" + std::to_wstring(chromeDelayMs) + L"\r\n";
+    if (chromeFadeMs != 310) changes += L"ChromeFadeMs=" + std::to_wstring(chromeFadeMs) + L"\r\n";
+    if (chromeOpacityPercent != 80) changes += L"ChromeOpacityPercent=" + std::to_wstring(chromeOpacityPercent) + L"\r\n";
+    for (std::size_t i = 0; i < selectionKeys.size(); ++i) {
+        if (!selectionCounts[i]) changes += std::wstring(selectionKeys[i]) + L"=Off\r\n";
+    }
+    const Settings defaults;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i] != defaults.keys[i]) changes += std::wstring(commands[i].name) + L"=" + chordName(keys[i]) + L"\r\n";
+    }
+    if (changes.empty()) return DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    replaceBytes(path, toUtf8(L"[CleanSlate]\r\n" + changes));
+    return true;
+}
+
+std::filesystem::path programPath() {
+    std::wstring buffer(32768, L'\0');
+    const auto length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length == buffer.size()) systemError("Could not locate CleanSlate");
+    buffer.resize(length);
+    return buffer;
+}
+
+std::optional<std::filesystem::path> fileDialog(HWND owner, bool save, const std::filesystem::path& suggested, bool pdf) {
+    wchar_t buffer[32768]{};
+    const auto name = suggested.wstring();
+    std::copy_n(name.begin(), std::min(name.size(), std::size(buffer) - 1), buffer);
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = pdf ? L"PDF documents\0*.pdf\0All files\0*.*\0"
+                            : L"Text documents\0*.txt\0All files\0*.*\0";
+    dialog.lpstrFile = buffer;
+    dialog.nMaxFile = static_cast<DWORD>(std::size(buffer));
+    dialog.lpstrDefExt = pdf ? L"pdf" : L"txt";
+    dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    if (save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog)) return std::filesystem::path(buffer);
+    if (CommDlgExtendedError()) throw std::runtime_error("The file dialog could not complete.");
+    return std::nullopt;
+}
+
+std::wstring lineEndings(std::wstring_view text, Newline newline) {
+    if (newline == Newline::lf) return std::wstring(text);
+    std::wstring result;
+    result.reserve(text.size());
+    for (const auto ch : text) {
+        if (ch != L'\n') result += ch;
+        else result += newline == Newline::crlf ? L"\r\n" : L"\r";
+    }
+    return result;
+}
+
+LoadedFile readFile(const std::filesystem::path& path, const Progress& progress) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto length = input.tellg();
+    if (length < 0) throw std::runtime_error("Could not read the file.");
+    if (length > INT_MAX) throw std::runtime_error("File is too large.");
+    std::string bytes(static_cast<std::size_t>(length), '\0');
+    input.seekg(0);
+    for (std::size_t done = 0; done < bytes.size();) {
+        const auto chunk = std::min<std::size_t>(bytes.size() - done, 1u << 20);
+        if (!input.read(bytes.data() + done, static_cast<std::streamsize>(chunk)))
+            throw std::runtime_error("Could not finish reading the file.");
+        done += chunk;
+        if (progress) progress(static_cast<int>(850.0 * done / bytes.size()));
+    }
+    const std::string_view contents(bytes);
+    LoadedFile result;
+    if (contents.starts_with(std::string_view("\xff\xfe\0\0", 4)) || contents.starts_with(std::string_view("\0\0\xfe\xff", 4))) {
+        throw std::runtime_error("Convert this UTF-32 file to UTF-8 before opening it.");
+    }
+    if (contents.starts_with("\xff\xfe") || contents.starts_with("\xfe\xff")) {
+        const bool littleEndian = contents.starts_with("\xff\xfe");
+        result.format.encoding = littleEndian ? Encoding::utf16LE : Encoding::utf16BE;
+        result.format.bom = true;
+        if (bytes.size() % 2 != 0) throw std::runtime_error("The UTF-16 file has an incomplete code unit.");
+        for (std::size_t i = 2; i < bytes.size(); i += 2) {
+            const auto a = static_cast<unsigned char>(bytes[i]);
+            const auto b = static_cast<unsigned char>(bytes[i + 1]);
+            result.text += static_cast<wchar_t>(littleEndian ? a | (b << 8) : (a << 8) | b);
+        }
+        checkUtf16(result.text);
+    } else {
+        result.format.bom = contents.starts_with("\xef\xbb\xbf");
+        result.text = fromUtf8(contents.substr(result.format.bom ? 3 : 0));
+    }
+    if (result.text.find(L'\0') != std::wstring::npos) throw std::runtime_error("The file contains null characters.");
+    const auto firstBreak = result.text.find_first_of(L"\r\n");
+    if (firstBreak != std::wstring::npos) {
+        if (result.text[firstBreak] == L'\n') result.format.newline = Newline::lf;
+        else if (firstBreak + 1 == result.text.size() || result.text[firstBreak + 1] != L'\n') result.format.newline = Newline::cr;
+    }
+    result.text = normalize(result.text);
+    if (progress) progress(950);
+    return result;
+}
+
+void writeFile(const std::filesystem::path& path, std::wstring_view text, TextFormat format, const Progress& progress) {
+    const auto value = lineEndings(text, format.newline);
+    std::string bytes;
+    if (format.encoding == Encoding::utf8) {
+        if (format.bom) bytes = "\xef\xbb\xbf";
+        bytes += toUtf8(value);
+    } else {
+        checkUtf16(value);
+        const bool littleEndian = format.encoding == Encoding::utf16LE;
+        bytes = littleEndian ? "\xff\xfe" : "\xfe\xff";
+        bytes.reserve(2 + value.size() * 2);
+        for (const unsigned unit : value) {
+            const auto lowerByte = static_cast<char>(unit & 0xff);
+            const auto upperByte = static_cast<char>(unit >> 8);
+            bytes += littleEndian ? lowerByte : upperByte;
+            bytes += littleEndian ? upperByte : lowerByte;
+        }
+    }
+    if (progress) progress(150);
+    replaceBytes(path, bytes, progress);
+}
+
+std::wstring formatLabel(TextFormat format) {
+    std::wstring label = format.encoding == Encoding::utf16LE ? L"UTF-16 LE" :
+        format.encoding == Encoding::utf16BE ? L"UTF-16 BE" : format.bom ? L"UTF-8 BOM" : L"UTF-8";
+    label += format.newline == Newline::crlf ? L"  ·  CRLF" : format.newline == Newline::lf ? L"  ·  LF" : L"  ·  CR";
+    return label;
+}
+
+void showError(HWND owner, std::wstring_view title, const std::exception& error) {
+    const std::string message(error.what());
+    std::wstring detail;
+    try {
+        detail = fromUtf8(message);
+    } catch (...) {
+        detail.assign(message.begin(), message.end());
+    }
+    MessageBoxW(owner, detail.c_str(), std::wstring(title).c_str(), MB_OK | MB_ICONERROR);
+}
+
+HFONT editorFont(int height) {
+    return CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, editorFamily());
+}
+
+bool drawTextRow(HDC dc, std::wstring_view row, std::span<const int> positions, int x, int y) {
+    std::vector<int> advances(row.size());
+    for (Offset i = 0; i < row.size(); ++i) advances[i] = positions[i + 1] - positions[i];
+    for (Offset start = 0; start < row.size();) {
+        const auto end = std::min(row.find(L'\t', start), row.size());
+        if (end > start) {
+            if (!ExtTextOutW(dc, x + positions[start], y, 0, nullptr, row.data() + start,
+                static_cast<UINT>(end - start), advances.data() + start)) return false;
+        }
+        start = end + 1;
+    }
+    return true;
+}
+
+} // namespace slate

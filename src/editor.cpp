@@ -1,0 +1,1038 @@
+#include "editor.hpp"
+#include "resource.h"
+
+#include <dwmapi.h>
+#include <ole2.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cwchar>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace slate {
+namespace {
+constexpr wchar_t windowClass[] = L"CleanSlate";
+constexpr wchar_t surfaceClass[] = L"CleanSlateSurface";
+constexpr int workspaceId = 101;
+constexpr int headerId = 102;
+constexpr int statusId = 103;
+constexpr int editId = 104;
+
+unsigned modifiers() {
+    return ((GetKeyState(VK_CONTROL) & 0x8000) ? control : 0) |
+        ((GetKeyState(VK_MENU) & 0x8000) ? alt : 0) |
+        ((GetKeyState(VK_SHIFT) & 0x8000) ? shift : 0);
+}
+
+RECT dialogRect(HWND dialog, int x, int y, int width, int height) {
+    RECT rect{x, y, x + width, y + height};
+    MapDialogRect(dialog, &rect);
+    return rect;
+}
+
+HWND addDialogControl(HWND dialog, const wchar_t* type, const wchar_t* value, DWORD style,
+                      const RECT& rect, int id, DWORD exStyle = 0) {
+    auto controlWindow = CreateWindowExW(exStyle, type, value, WS_CHILD | WS_VISIBLE | style,
+        rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+        dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE)), nullptr);
+    SendMessageW(controlWindow, WM_SETFONT, SendMessageW(dialog, WM_GETFONT, 0, 0), TRUE);
+    return controlWindow;
+}
+} // namespace
+
+Editor::Editor(HINSTANCE instance) : instance_(instance) {
+    ini_ = programPath().parent_path() / L"CleanSlate.ini";
+    icon_ = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_CLEANSLATE));
+}
+
+bool Editor::create(int show) {
+    WNDCLASSEXW main{};
+    main.cbSize = sizeof(main);
+    main.style = CS_DBLCLKS;
+    main.lpfnWndProc = windowProc;
+    main.hInstance = instance_;
+    main.hIcon = main.hIconSm = icon_;
+    main.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    main.lpszClassName = windowClass;
+    if (!RegisterClassExW(&main)) return false;
+
+    WNDCLASSEXW surface{};
+    surface.cbSize = sizeof(surface);
+    surface.style = CS_DBLCLKS;
+    surface.lpfnWndProc = surfaceProc;
+    surface.hInstance = instance_;
+    surface.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    surface.lpszClassName = surfaceClass;
+    if (!RegisterClassExW(&surface)) return false;
+
+    const UINT systemDpi = GetDpiForSystem();
+    window_ = CreateWindowExW(0, windowClass, L"CleanSlate",
+        WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(940, systemDpi, 96), MulDiv(710, systemDpi, 96),
+        nullptr, nullptr, instance_, this);
+    if (!window_) return false;
+    ShowWindow(window_, show == SW_SHOWMAXIMIZED ? SW_SHOWNORMAL : show);
+    if (show == SW_SHOWMAXIMIZED) toggleMaximize();
+    SetFocus(edit_);
+    // Layered child content rendered before the parent is visible can be discarded.
+    positionChrome();
+    paintChrome();
+    return true;
+}
+
+LRESULT CALLBACK Editor::windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        auto* editor = static_cast<Editor*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+        editor->window_ = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(editor));
+    }
+    const auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    return editor ? editor->windowMessage(message, wParam, lParam) : DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT CALLBACK Editor::surfaceProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_NCCREATE) {
+        const auto editor = reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(editor));
+    }
+    const auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!editor) return DefWindowProcW(hwnd, message, wParam, lParam);
+    if (message == WM_NCHITTEST && editor->resizeHit({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) != HTCLIENT) {
+        return HTTRANSPARENT;
+    }
+    if (message == WM_LBUTTONDOWN) {
+        POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ClientToScreen(hwnd, &screen);
+        const auto edge = editor->resizeHit(screen);
+        if (edge != HTCLIENT) {
+            editor->beginResize(edge, screen);
+            return 0;
+        }
+    }
+    if (hwnd == editor->workspace_) return editor->workspaceMessage(message, wParam, lParam);
+    if (hwnd == editor->header_) return editor->headerMessage(message, wParam, lParam);
+    if (hwnd == editor->status_) return editor->statusMessage(message, wParam, lParam);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+LRESULT Editor::resizeHit(POINT screen) const {
+    if (maximized_ || rolled_ || rollStarted_) return HTCLIENT;
+    RECT rect{};
+    GetWindowRect(window_, &rect);
+    const auto pad = scale(7);
+    const bool left = screen.x < rect.left + pad;
+    const bool right = screen.x >= rect.right - pad;
+    const bool top = screen.y < rect.top + pad;
+    const bool bottom = screen.y >= rect.bottom - pad;
+    if (top) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+    if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+    if (left) return HTLEFT;
+    if (right) return HTRIGHT;
+    return HTCLIENT;
+}
+
+void Editor::beginResize(LRESULT edge, POINT screen) {
+    if (maximized_ || resize_) return;
+    RECT rect{};
+    GetWindowRect(window_, &rect);
+    resize_ = Resize{rect, screen, edge};
+    SetCapture(window_);
+}
+
+void Editor::resizeTo(POINT screen) {
+    const auto& start = *resize_;
+    const auto edge = start.edge;
+    auto rect = start.bounds;
+    const auto dx = screen.x - start.anchor.x;
+    const auto dy = screen.y - start.anchor.y;
+    const auto minimumWidth = static_cast<LONG>(scale(430));
+    const auto minimumHeight = static_cast<LONG>(scale(270));
+    if (edge == HTLEFT || edge == HTTOPLEFT || edge == HTBOTTOMLEFT)
+        rect.left = std::min(rect.left + dx, rect.right - minimumWidth);
+    if (edge == HTRIGHT || edge == HTTOPRIGHT || edge == HTBOTTOMRIGHT)
+        rect.right = std::max(rect.right + dx, rect.left + minimumWidth);
+    if (edge == HTTOP || edge == HTTOPLEFT || edge == HTTOPRIGHT)
+        rect.top = std::min(rect.top + dy, rect.bottom - minimumHeight);
+    if (edge == HTBOTTOM || edge == HTBOTTOMLEFT || edge == HTBOTTOMRIGHT)
+        rect.bottom = std::max(rect.bottom + dy, rect.top + minimumHeight);
+
+    SetWindowPos(window_, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
+}
+
+void Editor::endResize() {
+    if (!resize_) return;
+    resize_.reset();
+    if (GetCapture() == window_) ReleaseCapture();
+}
+
+LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_CREATE:
+        try { initialize(); }
+        catch (const std::exception& error) { showError(window_, L"CleanSlate", error); return -1; }
+        return 0;
+    case WM_NCCALCSIZE:
+        return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(window_, &paint);
+        fill(dc, paint.rcPaint, settings_.paged ? palette().desk : palette().canvas);
+        EndPaint(window_, &paint);
+        return 0;
+    }
+    case WM_NCHITTEST:
+        return resizeHit({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+    case WM_NCLBUTTONDOWN:
+        if (wParam >= HTLEFT && wParam <= HTBOTTOMRIGHT) {
+            beginResize(static_cast<LRESULT>(wParam), {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            return 0;
+        }
+        break;
+    case WM_NCLBUTTONDBLCLK:
+        if (wParam == HTCAPTION) {
+            if (rolled_) toggleRoll();
+            else toggleMaximize();
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ClientToScreen(window_, &screen);
+        const auto edge = resizeHit(screen);
+        if (edge != HTCLIENT) {
+            beginResize(edge, screen);
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE:
+        if (resize_) {
+            POINT screen{};
+            GetCursorPos(&screen);
+            resizeTo(screen);
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+    case WM_NCLBUTTONUP:
+        if (resize_) {
+            POINT screen{};
+            GetCursorPos(&screen);
+            resizeTo(screen);
+            endResize();
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        if (resize_) {
+            endResize();
+            return 0;
+        }
+        break;
+    case WM_SETCURSOR:
+        if (resize_) {
+            DefWindowProcW(window_, message, reinterpret_cast<WPARAM>(window_),
+                MAKELPARAM(resize_->edge, WM_MOUSEMOVE));
+            return TRUE;
+        }
+        break;
+    case WM_NCACTIVATE:
+        return DefWindowProcW(window_, message, wParam, -1);
+    case WM_GETMINMAXINFO: {
+        auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
+        limits->ptMinTrackSize = {scale(430), scale(rolled_ || rollStarted_ ? titleHeight : 270)};
+        return 0;
+    }
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) {
+            if (rollStarted_ || rolled_) positionChrome();
+            else {
+                if (!maximized_ && !changingWindowMode_ && workspaceWidth_ &&
+                    settings_.cleanOnMaximize && !settings_.defaultClean &&
+                    (LOWORD(lParam) != workspaceWidth_ ||
+                     HIWORD(lParam) != workspaceHeight_))
+                    setCleanMode(false);
+                if (drag_) {
+                    finishDrag(false);
+                    if (drag_) completeDrag();
+                }
+                layout();
+            }
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        dpi_ = HIWORD(wParam);
+        const auto rect = reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(window_, nullptr, rect->left, rect->top, rect->right - rect->left,
+            rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        layout();
+        return 0;
+    }
+    case WM_SETFOCUS:
+        if (edit_ && !rolled_) SetFocus(edit_);
+        return 0;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+        if (settings_.systemTheme) updateTheme();
+        break;
+    case WM_SYSCOMMAND:
+        if ((wParam & 0xfff0) == SC_MINIMIZE && settings_.pin) {
+            minimize();
+            return 0;
+        }
+        if ((wParam & 0xfff0) == SC_MAXIMIZE) {
+            if (!maximized_) toggleMaximize();
+            return 0;
+        }
+        if ((wParam & 0xfff0) == SC_RESTORE && !IsIconic(window_) && (maximized_ || rolled_)) {
+            if (rolled_) toggleRoll();
+            else toggleMaximize();
+            return 0;
+        }
+        break;
+    case WM_TIMER:
+        if (wParam == headerTimer || wParam == statusTimer) animateBar(wParam == statusTimer);
+        if (wParam == dragTimer) dragTick();
+        if (wParam == rollTimer) animateRoll();
+        if (wParam == caretTimer) {
+            caretOn_ = !caretOn_;
+            if (!document_.selection().length() && !drag_) {
+                auto area = caretBox();
+                InflateRect(&area, 1, 0);
+                InvalidateRect(workspace_, &area, FALSE);
+            }
+        }
+        if (wParam == settingsTimer) saveSettings();
+        if (wParam == selectionTimer) scrollSelection();
+        if (wParam == themeTimer) updateTheme();
+        if (wParam == sectionClickTimer) applySectionClick();
+        if (wParam == textDragTimer) textDragTick();
+        return 0;
+    case WM_MEASUREITEM:
+        measureMenu(*reinterpret_cast<MEASUREITEMSTRUCT*>(lParam));
+        return TRUE;
+    case WM_DRAWITEM:
+        drawMenu(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+    case WM_CLOSE:
+        if (busy() || !resolvePlacement()) return 0;
+        if (confirmClose()) {
+            if (settingsPending_) saveSettings();
+            DestroyWindow(window_);
+        }
+        return 0;
+    case WM_DESTROY:
+        revokeTextDrops();
+        if (uiFont_) DeleteObject(uiFont_);
+        if (editFont_) DeleteObject(editFont_);
+        if (foldFont_) DeleteObject(foldFont_);
+        if (measureFont_) DeleteObject(measureFont_);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window_, message, wParam, lParam);
+}
+
+void Editor::initialize() {
+    dpi_ = GetDpiForWindow(window_);
+    try {
+        settings_ = Settings::load(ini_);
+    } catch (const std::exception& error) {
+        showError(window_, L"Could not read settings", error);
+    }
+
+    auto child = [&](int id, DWORD exStyle, DWORD clipStyle) {
+        return CreateWindowExW(exStyle, surfaceClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | clipStyle,
+            0, 0, 0, 0, window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, this);
+    };
+    workspace_ = child(workspaceId, 0, 0);
+    header_ = child(headerId, WS_EX_LAYERED, WS_CLIPSIBLINGS);
+    status_ = child(statusId, WS_EX_LAYERED, WS_CLIPSIBLINGS);
+    edit_ = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
+        WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL | ES_WANTRETURN | ES_NOOLEDRAGDROP,
+        0, 0, 0, 0, workspace_, reinterpret_cast<HMENU>(editId), instance_, nullptr);
+    if (!workspace_ || !header_ || !status_ || !edit_ ||
+        !SetWindowSubclass(edit_, editProc, 1, reinterpret_cast<DWORD_PTR>(this))) {
+        throw std::runtime_error("Could not create the native editor controls.");
+    }
+    const auto region = CreateRectRgn(0, 0, 0, 0);
+    if (!region || !SetWindowRgn(edit_, region, FALSE)) {
+        if (region) DeleteObject(region);
+        throw std::runtime_error("Could not initialize the keyboard input surface.");
+    }
+    SendMessageW(edit_, EM_EXLIMITTEXT, 0, 0x7ffffff0);
+    SendMessageW(edit_, EM_SETUNDOLIMIT, 0, 0);
+    SendMessageW(edit_, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
+    measureFont_ = editorFont(fontSize);
+    const auto dc = GetDC(workspace_);
+    const auto previous = SelectObject(dc, measureFont_);
+    const auto space = measureGlyph(dc, L" ");
+    asciiAdvance_ = space;
+    for (wchar_t unit = L'!'; unit <= L'~'; ++unit) {
+        if (measureGlyph(dc, std::wstring_view(&unit, 1)) != space) asciiAdvance_ = 0;
+    }
+    SelectObject(dc, previous);
+    ReleaseDC(workspace_, dc);
+    SetWindowPos(window_, settings_.pin ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    applyThemePreference();
+    reset();
+    setCleanMode(settings_.defaultClean);
+    registerTextDrops();
+}
+
+bool Editor::preTranslate(const MSG& message) {
+    const bool down = message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN;
+    const bool up = message.message == WM_KEYUP || message.message == WM_SYSKEYUP;
+    if (!down && !up) return false;
+    if (busy()) return true;
+    const auto key = static_cast<UINT>(message.wParam);
+    if (resize_ && down && key == VK_ESCAPE) {
+        const auto start = resize_->bounds;
+        endResize();
+        SetWindowPos(window_, nullptr, start.left, start.top, start.right - start.left, start.bottom - start.top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+        return true;
+    }
+    if (drag_) {
+        if (key == VK_CONTROL || key == VK_SHIFT) {
+            if (key == VK_CONTROL) drag_->controlDown = down;
+            else drag_->shiftDown = down;
+            if (drag_->moved && !drag_->settling && refreshDragModifiers()) dragTo(drag_->pointer);
+        } else if (down && key == VK_ESCAPE) finishDrag(false);
+        return true;
+    }
+    if (textDrag_) {
+        if (key == VK_CONTROL) {
+            textDrag_->copy = down;
+            if (textDrag_->moving) moveTextDrag(dropPointer_);
+        } else if (down && key == VK_ESCAPE) finishTextDrag({}, false);
+        return true;
+    }
+    if (!down) {
+        if (key == VK_MENU && keyboardRectangle_) {
+            finishRectangle();
+            return true;
+        }
+        return false;
+    }
+    const auto mods = modifiers();
+    if (placement_) {
+        if (key == VK_RETURN && mods == 0) { finishPlacement(true); return true; }
+        if (key == VK_ESCAPE) { finishPlacement(false); return true; }
+        if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN) {
+            auto position = placement_->position;
+            if (key == VK_LEFT) --position.column;
+            if (key == VK_RIGHT) ++position.column;
+            if (key == VK_UP) --position.line;
+            if (key == VK_DOWN) ++position.line;
+            movePlacement(position, true);
+            return true;
+        }
+        if ((key == VK_BACK || key == VK_DELETE || key == VK_RETURN || key == VK_INSERT) && !resolvePlacement()) return true;
+    }
+    if (!rolled_ && (mods & alt) && !(mods & control && (GetKeyState(VK_RMENU) & 0x8000)) && rectangleKey(key, mods)) return true;
+    if ((mods == alt && key == VK_F9) ||
+        (key == VK_DOWN && ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000))) {
+        minimize();
+        return true;
+    }
+    if (rolled_ && key != VK_F10) return false;
+    if (keyboardRectangle_ && key == VK_ESCAPE) { finishRectangle(); return true; }
+    if (key == VK_ESCAPE && (maximized_ || cleanMode_)) {
+        if (maximized_) toggleMaximize();
+        else setCleanMode(false);
+        return true;
+    }
+    if ((mods & control) && !(mods & alt)) {
+        if (key == VK_OEM_4 || key == VK_OEM_6 || key == '0') {
+            if (key == '0') changeZoom(100);
+            else stepZoom(key == VK_OEM_4 ? -1 : 1);
+            return true;
+        }
+    }
+    if (message.hwnd == edit_ && key == VK_RETURN && (mods == shift || mods == 0) && !composing_) {
+        captureSelection();
+        replaceSelected(mods == shift ? L"\n " : L"\n");
+        return true;
+    }
+    if (shortcut(key)) return true;
+    if ((key == VK_F10 && modifiers() == 0) || (key == VK_SPACE && modifiers() == alt)) {
+        openMenu();
+        return true;
+    }
+    if (message.hwnd != edit_) return false;
+    if (mods == control && (key == 'B' || key == 'I' || key == 'U')) return true;
+    return pageKey(key, mods);
+}
+
+bool Editor::shortcut(UINT key) {
+    const auto mods = modifiers();
+    if (mods == (control | alt) && (GetKeyState(VK_RMENU) & 0x8000)) return false;
+    for (std::size_t i = 0; i < settings_.keys.size(); ++i) {
+        if (matches(settings_.keys[i], key, mods)) {
+            run(static_cast<Action>(i));
+            return true;
+        }
+    }
+    if (mods == (control | shift) && key == 'Z' && settings_.keys[index(Action::redo)] == commands[index(Action::redo)].shortcut) {
+        run(Action::redo);
+        return true;
+    }
+    return false;
+}
+
+void Editor::saveSettings() {
+    settingsPending_ = false;
+    KillTimer(window_, settingsTimer);
+    try {
+        if (!settings_.save(ini_)) throw std::runtime_error("The settings file could not be updated.");
+        settingWarning_ = false;
+    } catch (const std::exception& error) {
+        if (!settingWarning_) showError(window_, L"Could not save settings beside CleanSlate.exe", error);
+        settingWarning_ = true;
+    }
+}
+
+void Editor::updateTheme() {
+    bool preference = settings_.dark;
+    if (settings_.systemTheme) {
+        DWORD lightTheme = 1;
+        DWORD size = sizeof(lightTheme);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &lightTheme, &size) == ERROR_SUCCESS)
+            preference = lightTheme == 0;
+    }
+    if (dark_ == preference) return;
+    dark_ = preference;
+    const BOOL enable = dark_;
+    DwmSetWindowAttribute(window_, 20, &enable, sizeof(enable));
+    if (!edit_) return;
+    RedrawWindow(header_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    InvalidateRect(status_, nullptr, FALSE);
+    InvalidateRect(workspace_, nullptr, FALSE);
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void Editor::applyThemePreference() {
+    if (settings_.systemTheme) SetTimer(window_, themeTimer, 2000, nullptr);
+    else KillTimer(window_, themeTimer);
+    updateTheme();
+}
+
+void Editor::updateTitle() {
+    std::wstring name = path_.empty() ? L"Untitled.txt" : path_.filename().wstring();
+    if (document_.dirty()) name += L"  •";
+    name += L" — CleanSlate";
+    SetWindowTextW(window_, name.c_str());
+    InvalidateRect(header_, nullptr, FALSE);
+}
+
+void Editor::updateIndicators() {
+    InvalidateRect(status_, nullptr, FALSE);
+}
+
+void Editor::reset(std::wstring text, std::filesystem::path file, TextFormat format, std::vector<Page> printed) {
+    clearMultipleSelection();
+    document_.reset(std::move(text));
+    if (!printed.empty()) {
+        printed_ = std::move(printed);
+        printRevision_ = document_.revision();
+    }
+    path_ = std::move(file);
+    format_ = format;
+    structureLevel_ = 1;
+    typing_ = false;
+    selectionBackward_ = false;
+    folded_.clear();
+    clearSectionCycle();
+    viewportScroll_ = {};
+    activePage_ = 0;
+    layout();
+    synchronize();
+    updateTitle();
+    if (IsWindowVisible(window_)) paintChrome();
+}
+
+void Editor::openFile(const std::filesystem::path& file) {
+    LoadedFile loaded;
+    std::vector<Page> printed;
+    const bool paged = settings_.paged;
+    runTask(L"Opening file", [&](const Progress& progress) {
+        loaded = readFile(file, progress);
+        if (paged) printed = preparePrint(loaded.text);
+    });
+    reset(std::move(loaded.text), file, loaded.format, std::move(printed));
+}
+
+void Editor::openInitial(const std::filesystem::path& file) {
+    try { openFile(file); }
+    catch (const std::exception& error) { showError(window_, L"Could not open file", error); }
+}
+
+bool Editor::save(bool chooseFile) {
+    try {
+        auto target = path_;
+        if (target.empty() || chooseFile) {
+            const auto selected = fileDialog(window_, true, target.empty() ? std::filesystem::path(L"Untitled.txt") : target);
+            if (!selected) return false;
+            target = *selected;
+        }
+        const auto text = std::wstring_view(document_.text());
+        const auto format = format_;
+        runTask(L"Saving file", [&](const Progress& progress) { writeFile(target, text, format, progress); });
+        path_ = std::move(target);
+        document_.markSaved();
+        updateTitle();
+        return true;
+    } catch (const std::exception& error) {
+        showError(window_, L"Could not save file", error);
+        return false;
+    }
+}
+
+bool Editor::confirmClose() {
+    if (!document_.dirty()) return true;
+    const auto name = path_.empty() ? L"Untitled.txt" : path_.filename().wstring();
+    const auto prompt = L"Save changes to " + name + L"?";
+    const auto choice = MessageBoxW(window_, prompt.c_str(), L"CleanSlate", MB_YESNOCANCEL | MB_ICONQUESTION);
+    return choice == IDNO || (choice == IDYES && save(false));
+}
+
+void Editor::print(bool pdf) {
+    const auto name = path_.empty() ? std::wstring(L"Untitled.txt") : path_.filename().wstring();
+    const auto text = std::wstring_view(document_.text());
+    if (pdf) {
+        auto suggested = std::filesystem::path(name);
+        suggested.replace_extension(L".pdf");
+        const auto output = fileDialog(window_, true, suggested, true);
+        if (!output) return;
+        const auto prepared = printRevision_ == document_.revision() ? &printed_ : nullptr;
+        runTask(L"Exporting PDF", [&](const Progress& progress) { exportPdf(name, text, prepared, *output, progress); });
+        return;
+    }
+    if (printRevision_ != document_.revision()) {
+        std::vector<Page> prepared;
+        runTask(L"Preparing print", [&](const Progress&) { prepared = preparePrint(text); });
+        printed_ = std::move(prepared);
+        printRevision_ = document_.revision();
+    }
+    auto target = choosePrinter(window_, printed_.size());
+    if (target.dc) {
+        runTask(L"Printing", [&](const Progress& progress) { printPages(target, name, text, printed_, progress); });
+    }
+}
+
+void Editor::switchView() {
+    if (!resolvePlacement()) return;
+    captureSelection();
+    const auto range = document_.selection();
+    auto source = selectionBackward_ ? range.start : range.end;
+    auto anchor = caretAt(source, activePage_).y;
+    if (anchor < canvasTop() || anchor + plainLine_ > canvasHeight_) {
+        if (settings_.paged) {
+            for (auto page = firstVisiblePage(spread_); page < pages().size(); ++page) {
+                const auto body = pageBody(page);
+                if (body.top >= canvasHeight_) break;
+                if (body.bottom <= canvasTop() || body.right <= 0 || body.left >= canvasWidth_) continue;
+                source = offsetAt({body.left, std::max<LONG>(canvasTop(), body.top)}, page).offset;
+                anchor = caretAt(source, page).y;
+                break;
+            }
+        } else {
+            const auto body = plainBody();
+            source = offsetAt({body.left, canvasTop()}, 0).offset;
+            anchor = caretAt(source).y;
+        }
+    }
+    settings_.paged = !settings_.paged;
+    InvalidateRect(window_, nullptr, FALSE);
+    std::swap(projection_, otherProjection_);
+    std::swap(projectionRevision_, otherProjectionRevision_);
+    viewportScroll_ = {};
+    layoutWorkspace();
+    synchronize(false);
+    scrollTo(false, caretAt(source).y - std::max<LONG>(canvasTop() + scale(6), anchor));
+    saveSettings();
+}
+
+void Editor::moveCurrent(int step, bool fromDialog) {
+    captureSelection();
+    const auto level = fromDialog ? structureLevel_ :
+        sectionCycle_ ? sectionCycle_->level : keyboardMoveLevel_.value_or(structureLevel_);
+    auto chosen = mergeRanges(selectionRanges());
+    if (chosen.empty()) chosen.push_back(document_.selection());
+    if (auto result = document_.previewStep(level, chosen, step)) {
+        auto selections = std::move(result->selectionRanges);
+        clearMultipleSelection();
+        commitMove(std::move(*result));
+        if (selections.size() > 1) selectedRanges_ = std::move(selections);
+        keyboardMoveLevel_ = level;
+        selectionBackward_ = false;
+        synchronize();
+        updateTitle();
+    }
+}
+
+void Editor::commitMove(MovePreview move) {
+    const auto selection = document_.selection();
+    if (move.map(selection.start) > move.map(selection.end)) selectionBackward_ = !selectionBackward_;
+    for (auto& key : folded_) {
+        key.start = move.keepStrongerBoundaries && document_.structure().sectionOrder(key) > move.level ? move.mapSlot(key.start) : move.map(key.start);
+    }
+    clearSectionCycle();
+    auto movedPages = printRevision_ == document_.revision() ? movePages(printed_, move) : std::vector<Page>{};
+    document_.apply(std::move(move.snapshot));
+    if (!movedPages.empty()) {
+        printed_ = std::move(movedPages);
+        printRevision_ = document_.revision();
+    }
+    typing_ = false;
+}
+
+void Editor::copy(bool cut, std::optional<Range> section) {
+    if (!section) captureSelection();
+    if (!section && !hasSelection()) return;
+    auto ranges = section ? std::vector{*section} : selectionRanges();
+    if (!writeSelectionClipboard(ranges, !section) || !cut) return;
+    if (section) {
+        clearMultipleSelection();
+        replace(*section, {});
+    } else replaceSelected({});
+}
+
+void Editor::paste(std::optional<Range> section, bool oneLine) {
+    if (!section) captureSelection();
+    if (!OpenClipboard(window_)) return;
+    std::wstring value;
+    if (const auto memory = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto data = static_cast<const wchar_t*>(GlobalLock(memory))) {
+            const auto units = GlobalSize(memory) / sizeof(wchar_t);
+            value.assign(data, std::find(data, data + units, L'\0'));
+            GlobalUnlock(memory);
+        }
+    }
+    CloseClipboard();
+    value = oneLine ? inlinePaste(value) : normalize(value);
+    if (value.empty()) return;
+    if (section) {
+        clearMultipleSelection();
+        replace(*section, value);
+    } else replaceSelected(value);
+}
+
+bool Editor::run(Action action) {
+    if (busy()) return false;
+    try {
+        if (!resolvePlacement()) return true;
+        switch (action) {
+        case Action::newFile: if (confirmClose()) reset(); break;
+        case Action::open:
+            if (const auto selected = fileDialog(window_, false, {})) {
+                if (confirmClose()) openFile(*selected);
+            }
+            break;
+        case Action::save: return save(false);
+        case Action::saveAs: return save(true);
+        case Action::print: print(false); break;
+        case Action::pdf: print(true); break;
+        case Action::undo:
+        case Action::redo:
+            if (action == Action::undo ? document_.undo() : document_.redo()) {
+                typing_ = false;
+                clearMultipleSelection();
+                folded_.clear();
+                clearSectionCycle();
+                synchronize();
+                updateTitle();
+            }
+            break;
+        case Action::cut: copy(true); break;
+        case Action::copy: copy(false); break;
+        case Action::paste: paste(); break;
+        case Action::pasteInline: paste(std::nullopt, true); break;
+        case Action::pastePlace: startPlacement(); break;
+        case Action::erase: pageKey(VK_DELETE, 0); break;
+        case Action::indent: indent(true); break;
+        case Action::outdent: indent(false); break;
+        case Action::properties:
+            if (!path_.empty()) {
+                SHELLEXECUTEINFOW properties{};
+                properties.cbSize = sizeof(properties);
+                properties.fMask = SEE_MASK_INVOKEIDLIST;
+                properties.hwnd = window_;
+                properties.lpVerb = L"properties";
+                properties.lpFile = path_.c_str();
+                properties.nShow = SW_SHOWNORMAL;
+                if (!ShellExecuteExW(&properties)) throw std::runtime_error("Could not open file properties.");
+            }
+            break;
+        case Action::selectAll: select({0, document_.text().size()}); break;
+        case Action::view: switchView(); break;
+        case Action::structure: {
+            const auto answer = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_STRUCTURE), window_,
+                structureProc, reinterpret_cast<LPARAM>(this));
+            if (answer == IDC_MOVE_UP || answer == IDC_MOVE_DOWN) moveCurrent(answer == IDC_MOVE_UP ? -1 : 1, true);
+            break;
+        }
+        case Action::moveUp: moveCurrent(-1); break;
+        case Action::moveDown: moveCurrent(1); break;
+        case Action::emDash:
+        case Action::enDash:
+        case Action::nbsp:
+            captureSelection();
+            {
+                const std::wstring_view text = action == Action::emDash ? L"—" : action == Action::enDash ? L"–" : L"\u00a0";
+                if (selectedRanges_.empty()) replace(overtypeSpan(document_.selection(), text), text);
+                else replaceSelected(text);
+            }
+            break;
+        case Action::settings: {
+            const auto priorDefault = settings_.defaultClean;
+            const auto priorAuto = settings_.cleanOnMaximize;
+            if (DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_SETTINGS), window_, settingsProc,
+                reinterpret_cast<LPARAM>(this)) == IDOK) {
+                invalidateFolds();
+                if (priorDefault != settings_.defaultClean || (maximized_ && priorAuto != settings_.cleanOnMaximize))
+                    cleanMode_ = settings_.defaultClean || (maximized_ && settings_.cleanOnMaximize);
+                applyThemePreference();
+                saveSettings();
+                layout();
+                refreshChrome();
+                synchronize(false);
+            }
+            break;
+        }
+        case Action::close: SendMessageW(window_, WM_CLOSE, 0, 0); break;
+        case Action::count: return false;
+        }
+    } catch (const std::exception& error) {
+        showError(window_, L"CleanSlate", error);
+        return false;
+    }
+    return true;
+}
+
+INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        const auto editor = reinterpret_cast<Editor*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        const auto chooser = GetDlgItem(dialog, IDC_HEADER);
+        SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fade In (gradual)"));
+        SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fade"));
+        SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Slide"));
+        SendMessageW(chooser, CB_SETCURSEL, static_cast<WPARAM>(editor->settings_.headerAnimation), 0);
+        const auto theme = GetDlgItem(dialog, IDC_THEME);
+        for (const auto name : {L"Light", L"Dark", L"Use system theme"})
+            SendMessageW(theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+        SendMessageW(theme, CB_SETCURSEL, editor->settings_.systemTheme ? 2 : editor->settings_.dark ? 1 : 0, 0);
+        CheckDlgButton(dialog, IDC_WRAP, editor->settings_.wrap ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_SHOW_HANDLES, editor->settings_.showHandles ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemInt(dialog, IDC_PAGE_PADDING, editor->settings_.pagePadding, FALSE);
+        SetDlgItemInt(dialog, IDC_FADE_RADIUS, editor->settings_.fadeRadius, FALSE);
+        const auto decimal = [&](int field, double value) {
+            auto text = std::to_wstring(value);
+            text.erase(text.find_last_not_of(L'0') + 1);
+            if (text.back() == L'.') text.pop_back();
+            SetDlgItemTextW(dialog, field, text.c_str());
+        };
+        decimal(IDC_CHROME_DELAY, editor->settings_.chromeDelayMs / 1000.0);
+        decimal(IDC_CHROME_FADE, editor->settings_.chromeFadeMs / 1000.0);
+        decimal(IDC_CHROME_OPACITY, editor->settings_.chromeOpacityPercent / 100.0);
+        CheckDlgButton(dialog, IDC_HIDE_HEADER, editor->settings_.hideHeader ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_HIDE_STATUS, editor->settings_.hideStatus ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_CLEAN_MAXIMIZE, editor->settings_.cleanOnMaximize ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_DEFAULT_CLEAN, editor->settings_.defaultClean ? BST_CHECKED : BST_UNCHECKED);
+        for (std::size_t i = 0; i < selectionCount; ++i)
+            CheckDlgButton(dialog, IDC_COUNT_CHARACTERS + static_cast<int>(i),
+                editor->settings_.selectionCounts[i] ? BST_CHECKED : BST_UNCHECKED);
+        int row = 47;
+        auto previous = GetDlgItem(dialog, IDC_COUNT_PAGES);
+        for (std::size_t i = 0; i < commands.size(); ++i) {
+            if (!commands[i].configurable) continue;
+            const auto name = chordName(editor->settings_.keys[i]);
+            addDialogControl(dialog, L"STATIC", commands[i].label, SS_LEFT, dialogRect(dialog, 205, row + 2, 102, 11), -1);
+            const auto field = addDialogControl(dialog, L"EDIT", name.c_str(), WS_TABSTOP | ES_AUTOHSCROLL,
+                dialogRect(dialog, 309, row, 70, 13), IDC_KEYS_FIRST + static_cast<int>(i), WS_EX_CLIENTEDGE);
+            SendMessageW(field, EM_SETLIMITTEXT, 48, 0);
+            SetWindowPos(field, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            previous = field;
+            row += 13;
+        }
+        return TRUE;
+    }
+    const auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!editor || message != WM_COMMAND) return FALSE;
+    switch (LOWORD(wParam)) {
+    case IDCANCEL:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    case IDC_RESET_KEYS:
+        for (std::size_t i = 0; i < commands.size(); ++i) {
+            if (commands[i].configurable) SetDlgItemTextW(dialog, IDC_KEYS_FIRST + static_cast<int>(i), chordName(commands[i].shortcut).c_str());
+        }
+        return TRUE;
+    case IDOK: {
+        auto changes = editor->settings_;
+        changes.headerAnimation = static_cast<HeaderAnimation>(SendDlgItemMessageW(dialog, IDC_HEADER, CB_GETCURSEL, 0, 0));
+        const auto theme = SendDlgItemMessageW(dialog, IDC_THEME, CB_GETCURSEL, 0, 0);
+        changes.systemTheme = theme == 2;
+        if (!changes.systemTheme) changes.dark = theme == 1;
+        changes.wrap = IsDlgButtonChecked(dialog, IDC_WRAP) == BST_CHECKED;
+        changes.showHandles = IsDlgButtonChecked(dialog, IDC_SHOW_HANDLES) == BST_CHECKED;
+        changes.hideHeader = IsDlgButtonChecked(dialog, IDC_HIDE_HEADER) == BST_CHECKED;
+        changes.hideStatus = IsDlgButtonChecked(dialog, IDC_HIDE_STATUS) == BST_CHECKED;
+        changes.cleanOnMaximize = IsDlgButtonChecked(dialog, IDC_CLEAN_MAXIMIZE) == BST_CHECKED;
+        changes.defaultClean = IsDlgButtonChecked(dialog, IDC_DEFAULT_CLEAN) == BST_CHECKED;
+        for (std::size_t i = 0; i < selectionCount; ++i)
+            changes.selectionCounts[i] = IsDlgButtonChecked(dialog, IDC_COUNT_CHARACTERS + static_cast<int>(i)) == BST_CHECKED;
+        BOOL validRadius = FALSE;
+        const auto radius = GetDlgItemInt(dialog, IDC_FADE_RADIUS, &validRadius, FALSE);
+        if (!validRadius || radius < minFadeRadius || radius > maxFadeRadius) {
+            MessageBoxW(dialog, L"Enter an interface fade-in radius from 12 to 240.", L"Interface fade-in radius", MB_ICONWARNING | MB_OK);
+            SetFocus(GetDlgItem(dialog, IDC_FADE_RADIUS));
+            return TRUE;
+        }
+        changes.fadeRadius = static_cast<int>(radius);
+        const auto decimal = [&](int field, double low, double high, const wchar_t* prompt) -> std::optional<double> {
+            wchar_t buffer[32]{};
+            const auto length = GetDlgItemTextW(dialog, field, buffer, 32);
+            std::replace(buffer, buffer + length, L',', L'.');
+            wchar_t* end{};
+            const auto value = std::wcstod(buffer, &end);
+            if (end != buffer && *end == 0 && value >= low && value <= high) return value;
+            MessageBoxW(dialog, prompt, L"Clean mode settings", MB_ICONWARNING | MB_OK);
+            SetFocus(GetDlgItem(dialog, field));
+            return std::nullopt;
+        };
+        const auto delay = decimal(IDC_CHROME_DELAY, 0.0, 3600.0, L"Enter a hide delay from 0 to 3600 seconds.");
+        if (!delay) return TRUE;
+        changes.chromeDelayMs = static_cast<int>(std::lround(*delay * 1000.0));
+        const auto fade = decimal(IDC_CHROME_FADE, 0.0, 10.0, L"Enter a fade duration from 0 to 10 seconds.");
+        if (!fade) return TRUE;
+        changes.chromeFadeMs = static_cast<int>(std::lround(*fade * 1000.0));
+        const auto opacity = decimal(IDC_CHROME_OPACITY, 0.1, 1.0, L"Enter an opacity from 0.1 to 1.0.");
+        if (!opacity) return TRUE;
+        changes.chromeOpacityPercent = static_cast<int>(std::lround(*opacity * 100.0));
+        BOOL validPadding = FALSE;
+        const auto padding = GetDlgItemInt(dialog, IDC_PAGE_PADDING, &validPadding, FALSE);
+        if (!validPadding || padding < 4 || padding > 96) {
+            MessageBoxW(dialog, L"Enter a side padding from 4 to 96.", L"Page spread", MB_ICONWARNING | MB_OK);
+            SetFocus(GetDlgItem(dialog, IDC_PAGE_PADDING));
+            return TRUE;
+        }
+        changes.pagePadding = static_cast<int>(padding);
+        std::set<std::pair<unsigned, UINT>> used;
+        for (const UINT key : {VK_OEM_4, VK_OEM_6, static_cast<int>('0')}) {
+            used.emplace(control, key);
+            used.emplace(control | shift, key);
+        }
+        for (std::size_t i = 0; i < commands.size(); ++i) {
+            if (!commands[i].configurable && changes.keys[i].key) used.emplace(changes.keys[i].modifiers, changes.keys[i].key);
+        }
+        for (std::size_t i = 0; i < commands.size(); ++i) {
+            if (!commands[i].configurable) continue;
+            const int id = IDC_KEYS_FIRST + static_cast<int>(i);
+            wchar_t buffer[49]{};
+            GetDlgItemTextW(dialog, id, buffer, 49);
+            const auto parsed = parseChord(buffer);
+            if (!parsed || (parsed->key && !used.emplace(parsed->modifiers, parsed->key).second)) {
+                const auto reason = parsed ? L"This shortcut is already in use." : L"Enter a valid shortcut, such as Ctrl+Shift+S.";
+                MessageBoxW(dialog, reason, commands[i].label, MB_ICONWARNING | MB_OK);
+                SetFocus(GetDlgItem(dialog, id));
+                return TRUE;
+            }
+            changes.keys[i] = *parsed;
+        }
+        editor->settings_ = changes;
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+INT_PTR CALLBACK Editor::structureProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        const auto editor = reinterpret_cast<Editor*>(lParam);
+        const auto combo = GetDlgItem(dialog, IDC_LEVEL);
+        std::set<std::size_t> levels{1, editor->structureLevel_};
+        for (const auto& boundary : editor->document_.structure().boundaries) levels.insert(boundary.level());
+        for (const auto level : levels) {
+            const auto label = level == 1 ? L"Paragraph" : L"Level " + std::to_wstring(level) + L" collection";
+            const auto item = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            SendMessageW(combo, CB_SETITEMDATA, item, level);
+            if (level == editor->structureLevel_) SendMessageW(combo, CB_SETCURSEL, item, 0);
+        }
+    }
+    const auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!editor) return FALSE;
+
+    if (message == WM_INITDIALOG || (message == WM_COMMAND && LOWORD(wParam) == IDC_LEVEL && HIWORD(wParam) == CBN_SELCHANGE)) {
+        const auto choice = SendDlgItemMessageW(dialog, IDC_LEVEL, CB_GETCURSEL, 0, 0);
+        editor->structureLevel_ = static_cast<std::size_t>(SendDlgItemMessageW(dialog, IDC_LEVEL, CB_GETITEMDATA, choice, 0));
+        const auto groups = editor->document_.structure().groups(editor->structureLevel_);
+        const auto current = groupAt(groups, editor->document_.selection().start);
+        auto info = groups.empty() ? std::wstring(L"This document has no paragraphs.") :
+            L"Group " + std::to_wstring(current + 1) + L" of " + std::to_wstring(groups.size()) +
+            L"   •   " + std::to_wstring(editor->structureLevel_ + 1) + L" line breaks";
+        SetDlgItemTextW(dialog, IDC_STRUCTURE_INFO, info.c_str());
+        EnableWindow(GetDlgItem(dialog, IDC_MOVE_UP), !groups.empty() && current > 0);
+        EnableWindow(GetDlgItem(dialog, IDC_MOVE_DOWN), current + 1 < groups.size());
+        return TRUE;
+    }
+    if (message == WM_COMMAND && (LOWORD(wParam) == IDCANCEL || LOWORD(wParam) == IDC_MOVE_UP || LOWORD(wParam) == IDC_MOVE_DOWN)) {
+        EndDialog(dialog, LOWORD(wParam));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+} // namespace slate
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&controls);
+    const auto richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!richEdit) {
+        MessageBoxW(nullptr, L"Windows Rich Edit could not be loaded.", L"CleanSlate", MB_ICONERROR);
+        return 1;
+    }
+    try {
+        struct OleApartment {
+            HRESULT result{OleInitialize(nullptr)};
+            ~OleApartment() { if (SUCCEEDED(result)) OleUninitialize(); }
+        } ole;
+        if (FAILED(ole.result)) throw std::runtime_error("OLE could not be initialized for text drops.");
+        slate::Editor editor(instance);
+        if (!editor.create(show)) return 1;
+        int count{};
+        if (const auto arguments = CommandLineToArgvW(GetCommandLineW(), &count)) {
+            if (count > 1) editor.openInitial(arguments[1]);
+            LocalFree(arguments);
+        }
+        MSG message{};
+        BOOL result{};
+        while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+            if (editor.preTranslate(message)) continue;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        return result < 0 ? 1 : static_cast<int>(message.wParam);
+    } catch (const std::exception& error) {
+        slate::showError(nullptr, L"Could not start CleanSlate", error);
+        return 1;
+    }
+}
