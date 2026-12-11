@@ -225,7 +225,7 @@ void Editor::finishTextDrag(POINT point, bool drop) {
     auto text = drag.copy ? document_.text() : removeRanges(document_.text(), ranges);
     const auto at = drag.copy ? target->offset : offsetAfterRemoval(target->offset, ranges);
     text.insert(at, copied.text);
-    const bool linear = !rectangleAnchor_ && retainedRectangles_.empty() && ranges.size() == 1;
+    const bool linear = !rectangleAnchor_ && retainedRectangleBreaks_.empty() && ranges.size() == 1;
     if (linear && text != document_.text()) {
         const auto source = ranges.front();
         for (auto& key : folded_) {

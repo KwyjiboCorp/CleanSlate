@@ -77,6 +77,8 @@ Editor::Spread Editor::arrangePages(const std::vector<Page>& pages, int availabl
     if (pages.empty()) return result;
 
     result.sheets.reserve(pages.size());
+    result.firstRows.reserve(pages.size() + 1);
+    result.firstRows.push_back(0);
     result.rowTops.reserve((pages.size() + result.columns - 1) / result.columns);
     int top = canvasTop() + scale(firstPageTop);
     for (std::size_t first = 0; first < pages.size(); first += result.columns) {
@@ -86,6 +88,7 @@ Editor::Spread Editor::arrangePages(const std::vector<Page>& pages, int availabl
             const auto left = result.left + col * (width + gap);
             const auto height = pageUnit(paperHeight - pages[first + col].hiddenRows * paperLine);
             result.sheets.push_back({left, top, left + width, top + height});
+            result.firstRows.push_back(result.firstRows.back() + pages[first + col].rows.size());
             rowHeight = std::max(rowHeight, height);
         }
         top += rowHeight + gap;
@@ -230,7 +233,8 @@ void Editor::clickPage(POINT point) {
             retainSelectionForClick();
             setMultipleSelection(range);
         } else selectText(range);
-        synchronize(true, *target, row);
+        if (overtyping_ && !multiple && !shiftDown && !range.length()) moveOverwriteCaret(gridHit(point));
+        else synchronize(true, *target, row);
     }
     SetCapture(workspace_);
     SetTimer(window_, selectionTimer, 30, nullptr);
@@ -287,8 +291,9 @@ void Editor::drawPage(HDC dc, std::size_t index, const Page& page) {
 }
 
 RECT Editor::caretBox() const {
-    if (rectangleActive()) {
-        const auto point = gridScreen(movingRectangleAnchor_ ? *rectangleAnchor_ : rectangleCaret_);
+    if (rectangleActive() || virtualCaret_) {
+        const auto point = gridScreen(rectangleActive() ?
+            (movingRectangleAnchor_ ? *rectangleAnchor_ : rectangleCaret_) : *virtualCaret_);
         const auto inset = std::max(1, pageUnit(2));
         return {point.x, point.y + inset, point.x + advance_, point.y + plainLine_ - inset};
     }
@@ -330,17 +335,19 @@ void Editor::drawRows(HDC dc, const RECT& body, std::size_t count, const Page* p
         }
         const auto selected = placement_ ? std::span<const Range>(placement_->placed) : std::span<const Range>(displayed);
         const auto& plain = visiblePlain();
+        const auto firstGridRow = rectangleActive() && page && !placement_ ?
+            gridRowNumber(static_cast<std::size_t>(page - pages().data()), 0) : 0;
         for (auto line = lineAtY(dirty.top, body.top, count); line < count; ++line) {
             const auto y = body.top + pageUnit(static_cast<int>(line) * paperLine);
             if (y >= dirty.bottom) break;
             const auto span = page ? page->rows[line].source : plain.rows[line];
             if (placement_ && placement_->firstExtension && span.start >= *placement_->firstExtension) break;
             const auto height = body.top + pageUnit(static_cast<int>(line + 1) * paperLine) - y;
-            if (!placement_) drawRectangleShade(dc, span, body.left, y, height);
+            if (!placement_) drawRectangleShade(dc, firstGridRow + line, body.left, y, height);
             drawProjectedRow(dc, view, span, body.left, y, height, selected,
                 !page && !plain.hyphens.empty() && plain.hyphens[line]);
         }
-        const bool active = !placement_ && !rectangleActive() && (!page || page == &pages()[activePage_]);
+        const bool active = !placement_ && !rectangleActive() && !virtualCaret_ && (!page || page == &pages()[activePage_]);
         if (caretOn_ && active && GetFocus() == edit_ && !selection.length() && !hasSelection() && !textDrop_) {
             const auto box = caretBox();
             if (overtyping_) {

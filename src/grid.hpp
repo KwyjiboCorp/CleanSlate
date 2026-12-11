@@ -33,6 +33,7 @@ constexpr Offset nextColumn(wchar_t unit, Offset column) {
 }
 
 std::wstring inlinePaste(std::wstring_view text);
+Offset gridColumns(std::wstring_view line);
 GridPoint gridPoint(std::wstring_view text, std::span<const Range> lines, Offset offset);
 Offset columnOffset(std::wstring_view line, Offset column);
 GridBox gridBox(GridPoint anchor, GridPoint current);
@@ -42,6 +43,8 @@ GridCopy copyGrid(std::wstring_view text, std::span<const Range> lines, std::spa
                   std::optional<GridBox> box = {});
 GridCopy copyMixedGrid(std::wstring_view text, std::span<const Range> lines, std::span<const Range> ranges,
                        std::span<const GridBox> rectangles);
+GridCopy copyGridWithBreaks(std::wstring_view text, std::span<const Range> lines, std::span<const Range> ranges,
+                           std::vector<Offset> breaks);
 TextGrid textGrid(std::wstring_view text);
 enum class GridMode { fill, overlap, obscure };
 

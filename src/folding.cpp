@@ -107,6 +107,7 @@ void Editor::openFoldMenu(POINT point) {
     addMenuItem(menu, pasteSection, key.level > 1 ? L"Paste (replace section)" : L"Paste (replace paragraph)",
         IsClipboardFormatAvailable(CF_UNICODETEXT));
     addMenuItem(menu, removeSection, key.level > 1 ? L"Delete section" : L"Delete paragraph");
+    if (!handle->higher) addMenuItem(menu, liquifySection, L"Liquify", section.length() > 0);
     ClientToScreen(workspace_, &point);
     popup_ = Popup::section;
     const auto selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr);
@@ -120,6 +121,7 @@ void Editor::openFoldMenu(POINT point) {
     case cutSection: copy(true, section); break;
     case pasteSection: paste(section); break;
     case removeSection: replace(section, {}); break;
+    case liquifySection: transformText(false, false, section); break;
     }
     SetFocus(edit_);
 }
@@ -139,6 +141,7 @@ void Editor::toggleFoldAt(SectionKey key) {
         if (!canFold(*section)) return;
         folded_.push_back(key);
     }
+    virtualCaret_.reset();
     invalidateFolds();
     synchronize(false);
     const auto after = caretAt(key.start);

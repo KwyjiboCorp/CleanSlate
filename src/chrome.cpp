@@ -452,7 +452,9 @@ void Editor::renderStatus() {
 
 void Editor::measureMenu(MEASUREITEMSTRUCT& item) const {
     item.itemHeight = static_cast<UINT>(scale(25));
-    item.itemWidth = static_cast<UINT>(scale(item.itemID >= restoreWindow ? 206 : item.itemID >= hideSection ? 178 : 245));
+    const bool section = item.itemID >= hideSection && item.itemID < restoreWindow;
+    const bool compact = item.itemID >= restoreWindow && item.itemID < wrapAdjust;
+    item.itemWidth = static_cast<UINT>(scale(section ? 178 : compact ? 206 : 245));
 }
 
 void Editor::drawMenu(const DRAWITEMSTRUCT& item) const {
@@ -481,7 +483,8 @@ void Editor::drawMenu(const DRAWITEMSTRUCT& item) const {
             on ? colors.canvas : colors.muted);
         padded.right -= scale(32);
     }
-    if (item.itemID >= placementFill && item.itemID <= placementObscure) {
+    if ((item.itemID >= placementFill && item.itemID <= placementObscure) ||
+        (item.itemID >= wrapAdjust && item.itemID <= wrapToggle)) {
         if (item.itemState & ODS_CHECKED) {
             const auto x = padded.left + scale(3);
             const auto y = (rect.top + rect.bottom) / 2;
@@ -504,7 +507,7 @@ HMENU Editor::createMenu(HBRUSH brush) const {
     return menu;
 }
 
-void Editor::addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled, bool checked) const {
+void Editor::addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled, bool checked, HMENU child) const {
     MENUITEMINFOW item{};
     item.cbSize = sizeof(item);
     item.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA;
@@ -513,11 +516,15 @@ void Editor::addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled,
     item.wID = id;
     item.dwTypeData = const_cast<wchar_t*>(name);
     item.dwItemData = reinterpret_cast<ULONG_PTR>(name);
+    if (child) {
+        item.fMask |= MIIM_SUBMENU;
+        item.hSubMenu = child;
+    }
     InsertMenuItemW(menu, static_cast<UINT>(GetMenuItemCount(menu)), TRUE, &item);
 }
 
 void Editor::openMenu() {
-    if (popup_ != Popup::none) return;
+    if (busy() || popup_ != Popup::none) return;
     const auto brush = CreateSolidBrush(palette().chrome);
     const auto menu = createMenu(brush);
     auto add = [&](Action action, bool enabled = true) {
@@ -537,6 +544,12 @@ void Editor::openMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::view);
     add(Action::structure);
+    const auto tools = createMenu(brush);
+    for (const auto action : {Action::liquifyAll, Action::bakeAll}) {
+        addMenuItem(tools, menuBase + static_cast<UINT>(action), commands[index(action)].label,
+            !document_.text().empty());
+    }
+    addMenuItem(menu, toolsSubmenu, L"Tools", true, false, tools);
     add(Action::settings);
     add(Action::close);
 
@@ -575,6 +588,11 @@ void Editor::openWorkspaceMenu(POINT point) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::indent);
     add(Action::outdent);
+    if (hasSelection()) {
+        add(Action::liquify);
+        add(Action::bakeWrapping);
+    }
+    if (!settings_.paged) addMenuItem(menu, wrapToggle, L"Enable line wrapping", true, settings_.wrap);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::properties, !path_.empty());
     ClientToScreen(workspace_, &point);
@@ -583,7 +601,44 @@ void Editor::openWorkspaceMenu(POINT point) {
     popup_ = Popup::none;
     DestroyMenu(menu);
     DeleteObject(brush);
-    if (chosen >= menuBase && chosen < menuBase + actionCount) run(static_cast<Action>(chosen - menuBase));
+    if (chosen == wrapToggle) applyWrapCommand(chosen);
+    else if (chosen >= menuBase && chosen < menuBase + actionCount) run(static_cast<Action>(chosen - menuBase));
+}
+
+void Editor::openWrapMenu(POINT point) {
+    if (popup_ != Popup::none) return;
+    const auto brush = CreateSolidBrush(palette().chrome);
+    const auto menu = createMenu(brush);
+    addMenuItem(menu, wrapAdjust, L"Adjust to workspace", true, settings_.wrapSnap == WrapSnap::adjust);
+    addMenuItem(menu, wrapAlways, L"Always snap", true, settings_.wrapSnap == WrapSnap::always);
+    addMenuItem(menu, wrapNever, L"Never snap", true, settings_.wrapSnap == WrapSnap::never);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    addMenuItem(menu, wrapToggle, L"Enable line wrapping", true, settings_.wrap);
+    for (const auto action : {Action::liquifyAll, Action::bakeAll}) {
+        addMenuItem(menu, menuBase + static_cast<UINT>(action), commands[index(action)].label,
+            !document_.text().empty());
+    }
+    ClientToScreen(workspace_, &point);
+    popup_ = Popup::workspace;
+    const auto chosen = static_cast<UINT>(TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr));
+    popup_ = Popup::none;
+    DestroyMenu(menu);
+    DeleteObject(brush);
+    if (chosen >= wrapAdjust && chosen <= wrapToggle) applyWrapCommand(chosen);
+    else if (chosen >= menuBase && chosen < menuBase + actionCount) run(static_cast<Action>(chosen - menuBase));
+}
+
+void Editor::applyWrapCommand(UINT command) {
+    if (command == wrapToggle) settings_.wrap = !settings_.wrap;
+    else settings_.wrapSnap = static_cast<WrapSnap>(command - wrapAdjust);
+    virtualCaret_.reset();
+    activeRow_.reset();
+    updatePlainLayout();
+    layoutViewport();
+    synchronize(false);
+    saveSettings();
+    SetFocus(edit_);
 }
 
 void Editor::openPlacementMenu(POINT point) {
@@ -612,7 +667,7 @@ void Editor::openPlacementMenu(POINT point) {
 }
 
 void Editor::openWindowMenu(POINT point) {
-    if (popup_ != Popup::none) return;
+    if (busy() || popup_ != Popup::none) return;
     const auto brush = CreateSolidBrush(palette().chrome);
     const auto menu = createMenu(brush);
     addMenuItem(menu, restoreWindow, L"Restore", maximized_ || rolled_ || IsIconic(window_));

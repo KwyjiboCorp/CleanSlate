@@ -420,7 +420,7 @@ bool Editor::preTranslate(const MSG& message) {
         return true;
     }
     if (!down) {
-        if (key == VK_MENU && keyboardRectangle_) {
+        if ((key == VK_MENU || key == VK_LMENU || key == VK_RMENU) && keyboardRectangle_) {
             finishRectangle();
             return true;
         }
@@ -472,6 +472,8 @@ bool Editor::preTranslate(const MSG& message) {
         return true;
     }
     if (message.hwnd != edit_) return false;
+    // Rich Edit would otherwise convert the hex digits before the caret to Unicode.
+    if (mods == alt && key == 'X' && (GetKeyState(VK_LMENU) & 0x8000)) return true;
     if (mods == control && (key == 'B' || key == 'I' || key == 'U')) return true;
     return pageKey(key, mods);
 }
@@ -655,6 +657,7 @@ void Editor::switchView() {
             anchor = caretAt(source).y;
         }
     }
+    virtualCaret_.reset();
     settings_.paged = !settings_.paged;
     InvalidateRect(window_, nullptr, FALSE);
     std::swap(projection_, otherProjection_);
@@ -765,6 +768,10 @@ bool Editor::run(Action action) {
         case Action::erase: pageKey(VK_DELETE, 0); break;
         case Action::indent: indent(true); break;
         case Action::outdent: indent(false); break;
+        case Action::liquify: transformText(false, false); break;
+        case Action::liquifyAll: transformText(false, true); break;
+        case Action::bakeWrapping: transformText(true, false); break;
+        case Action::bakeAll: transformText(true, true); break;
         case Action::properties:
             if (!path_.empty()) {
                 SHELLEXECUTEINFOW properties{};
@@ -838,6 +845,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         SendMessageW(theme, CB_SETCURSEL, editor->settings_.systemTheme ? 2 : editor->settings_.dark ? 1 : 0, 0);
         CheckDlgButton(dialog, IDC_WRAP, editor->settings_.wrap ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_SHOW_HANDLES, editor->settings_.showHandles ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemInt(dialog, IDC_WRAP_PADDING, editor->settings_.wrapPadding, FALSE);
         SetDlgItemInt(dialog, IDC_PAGE_PADDING, editor->settings_.pagePadding, FALSE);
         SetDlgItemInt(dialog, IDC_FADE_RADIUS, editor->settings_.fadeRadius, FALSE);
         const auto decimal = [&](int field, double value) {
@@ -889,6 +897,14 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         changes.systemTheme = theme == 2;
         if (!changes.systemTheme) changes.dark = theme == 1;
         changes.wrap = IsDlgButtonChecked(dialog, IDC_WRAP) == BST_CHECKED;
+        BOOL validWrapPadding = FALSE;
+        const auto wrapPadding = GetDlgItemInt(dialog, IDC_WRAP_PADDING, &validWrapPadding, FALSE);
+        if (!validWrapPadding || wrapPadding > 96) {
+            MessageBoxW(dialog, L"Enter a wrap guide padding from 0 to 96.", L"Wrap guide padding", MB_ICONWARNING | MB_OK);
+            SetFocus(GetDlgItem(dialog, IDC_WRAP_PADDING));
+            return TRUE;
+        }
+        changes.wrapPadding = static_cast<int>(wrapPadding);
         changes.showHandles = IsDlgButtonChecked(dialog, IDC_SHOW_HANDLES) == BST_CHECKED;
         changes.hideHeader = IsDlgButtonChecked(dialog, IDC_HIDE_HEADER) == BST_CHECKED;
         changes.hideStatus = IsDlgButtonChecked(dialog, IDC_HIDE_STATUS) == BST_CHECKED;

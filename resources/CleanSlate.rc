@@ -4,8 +4,8 @@
 IDI_CLEANSLATE ICON "CleanSlate.ico"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,5,2,0
-PRODUCTVERSION 0,5,2,0
+FILEVERSION 0,5,3,0
+PRODUCTVERSION 0,5,3,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.5.2"
+            VALUE "FileVersion", "0.5.3"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.5.2"
+            VALUE "ProductVersion", "0.5.3"
         END
     END
     BLOCK "VarFileInfo"
@@ -28,7 +28,7 @@ BEGIN
     END
 END
 
-IDD_SETTINGS DIALOGEX 0, 0, 394, 346
+IDD_SETTINGS DIALOGEX 0, 0, 394, 362
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "CleanSlate Settings"
 FONT 9, "Segoe UI"
@@ -51,22 +51,24 @@ BEGIN
     AUTOCHECKBOX "Hide status bar in clean mode", IDC_HIDE_STATUS, 15, 169, 166, 12
     AUTOCHECKBOX "Enter clean mode when maximized", IDC_CLEAN_MAXIMIZE, 15, 184, 166, 12
     AUTOCHECKBOX "Default to clean mode", IDC_DEFAULT_CLEAN, 15, 199, 166, 12
-    GROUPBOX "Workspace", -1, 7, 225, 181, 58
+    GROUPBOX "Workspace", -1, 7, 225, 181, 74
     LTEXT "Page spread side padding (4-96)", -1, 15, 237, 127, 12
     EDITTEXT IDC_PAGE_PADDING, 142, 234, 38, 13, ES_NUMBER | WS_TABSTOP
     AUTOCHECKBOX "Always show paragraph and section handles", IDC_SHOW_HANDLES, 15, 251, 166, 12
     AUTOCHECKBOX "Wrap lines in Plain view", IDC_WRAP, 15, 266, 166, 12
-    GROUPBOX "Selection counts in status bar", -1, 7, 289, 181, 40
-    AUTOCHECKBOX "Characters", IDC_COUNT_CHARACTERS, 15, 300, 55, 12
-    AUTOCHECKBOX "Words", IDC_COUNT_WORDS, 75, 300, 46, 12
-    AUTOCHECKBOX "Lines", IDC_COUNT_LINES, 128, 300, 46, 12
-    AUTOCHECKBOX "Paragraphs", IDC_COUNT_PARAGRAPHS, 15, 314, 57, 12
-    AUTOCHECKBOX "Pages", IDC_COUNT_PAGES, 75, 314, 46, 12
+    LTEXT "Wrap guide right padding (0-96)", -1, 15, 282, 127, 12
+    EDITTEXT IDC_WRAP_PADDING, 142, 279, 38, 13, ES_NUMBER | WS_TABSTOP
+    GROUPBOX "Selection counts in status bar", -1, 7, 305, 181, 40
+    AUTOCHECKBOX "Characters", IDC_COUNT_CHARACTERS, 15, 316, 55, 12
+    AUTOCHECKBOX "Words", IDC_COUNT_WORDS, 75, 316, 46, 12
+    AUTOCHECKBOX "Lines", IDC_COUNT_LINES, 128, 316, 46, 12
+    AUTOCHECKBOX "Paragraphs", IDC_COUNT_PARAGRAPHS, 15, 330, 57, 12
+    AUTOCHECKBOX "Pages", IDC_COUNT_PAGES, 75, 330, 46, 12
     GROUPBOX "Keyboard shortcuts", -1, 197, 7, 190, 262
     LTEXT "Use Ctrl, Alt, and Shift. Leave a field blank to disable its shortcut.", -1, 205, 20, 174, 24
     PUSHBUTTON "Reset shortcuts", IDC_RESET_KEYS, 205, 247, 74, 14
-    DEFPUSHBUTTON "Save", IDOK, 278, 314, 51, 14
-    PUSHBUTTON "Cancel", IDCANCEL, 335, 314, 51, 14
+    DEFPUSHBUTTON "Save", IDOK, 278, 330, 51, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 335, 330, 51, 14
 END
 
 IDD_STRUCTURE DIALOGEX 0, 0, 246, 78

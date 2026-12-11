@@ -15,7 +15,7 @@ enum class Action {
     newFile, open, save, saveAs, print, pdf,
     undo, redo, cut, copy, paste, pasteInline, pastePlace, selectAll, erase, indent, outdent, properties,
     view, structure, moveUp, moveDown,
-    emDash, enDash, nbsp, settings, close, count
+    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, count
 };
 
 struct Chord {
@@ -38,6 +38,9 @@ struct Command {
 };
 extern const std::array<Command, actionCount> commands;
 
+enum class WrapSnap { adjust, always, never };
+inline constexpr int defaultWrapPadding = 12;
+
 enum class HeaderAnimation { gradual, fade, slide };
 enum class SelectionCount : std::size_t { characters, words, lines, paragraphs, pages, count };
 inline constexpr auto selectionCount = static_cast<std::size_t>(SelectionCount::count);
@@ -51,6 +54,9 @@ struct Settings {
     bool paged{};
     bool wrap{};
     int wrapColumns{};
+    WrapSnap wrapSnap{WrapSnap::adjust};
+    int wrapPadding{defaultWrapPadding};
+    int wrapSnapOffset{};
     HeaderAnimation headerAnimation{HeaderAnimation::gradual};
     bool pin{};
     bool showHandles{};

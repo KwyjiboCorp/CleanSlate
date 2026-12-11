@@ -49,9 +49,10 @@ inline constexpr int maximumZoom = 200;
 double animationProgress(ULONGLONG started, double duration);
 
 enum class HeaderPart { none, menu, theme, pin, minimize, maximize, close, caption };
-enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSection, pasteSection, removeSection };
+enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSection, pasteSection, removeSection, liquifySection };
 enum WindowCommand : UINT { restoreWindow = 5100, moveWindow, sizeWindow, minimizeWindow,
     maximizeWindow, closeWindow, pinWindow, toggleTheme, followTheme, toggleCleanMode };
+enum WrapCommand : UINT { wrapAdjust = 5300, wrapAlways, wrapNever, wrapToggle, toolsSubmenu };
 enum PlacementCommand : UINT { placementFill = 5200, placementOverlap, placementObscure, placementApply, placementCancel };
 
 class Paint {
@@ -121,6 +122,7 @@ private:
         int left{}, width{}, height{}, columns{1};
         std::vector<RECT> sheets;
         std::vector<int> rowTops;
+        std::vector<std::size_t> firstRows;
     } spread_;
     bool verticalBar_{}, horizontalBar_{};
     int asciiAdvance_{};
@@ -132,8 +134,11 @@ private:
     std::optional<GridPoint> rectangleAnchor_;
     GridPoint rectangleCaret_{};
     std::vector<Range> rectangleBase_;
-    std::vector<GridBox> retainedRectangles_;
+    std::vector<Range> rectangleRows_;
+    std::vector<Offset> retainedRectangleBreaks_;
+    std::optional<GridPoint> virtualCaret_;
     bool rectangleGrab_{};
+    bool rectangleAdditive_{};
     bool keyboardRectangle_{};
     bool movingRectangleAnchor_{};
     struct DoubleClick {
@@ -143,6 +148,7 @@ private:
     };
     std::optional<DoubleClick> paragraphDoubleClick_;
     bool wrapGrab_{};
+    bool wrapGrabSnapped_{};
     LONG wrapAnchor_{};
     struct TextDrag {
         std::vector<Range> ranges;
@@ -175,6 +181,7 @@ private:
         std::vector<Range> rows;
         std::vector<bool> hyphens;
         int width{};
+        int columns{};
     } plain_;
     struct Placement {
         TextGrid grid;
@@ -421,11 +428,29 @@ private:
     RECT marginGrip() const;
     RECT wrapGrip() const;
     int wrapColumns() const;
+    int storedWrapColumns() const;
+    int wrapGuideEdge() const;
+    bool wrapSnapped() const;
+    void openWrapMenu(POINT point);
+    void applyWrapCommand(UINT command);
+    void transformText(bool bake, bool whole, std::optional<Range> section = {});
     void moveWrapGrip(POINT point);
     PlainLayout makePlainLayout(std::wstring_view text, std::span<const Range> lines) const;
     const PlainLayout& visiblePlain() const;
     const std::vector<Page>& visiblePages() const;
+    struct VisualRow {
+        Range text;
+        std::size_t page, row;
+    };
+    std::size_t gridRowCount() const;
+    std::size_t gridRowNumber(std::size_t page, std::size_t row) const;
+    VisualRow gridRow(std::size_t line) const;
+    GridPoint gridAt(Offset source, bool affinity = true) const;
     GridPoint gridHit(POINT point) const;
+    GridPoint navigateGrid(GridPoint point, UINT key, bool structural) const;
+    void revealGrid(GridPoint point);
+    void moveOverwriteCaret(GridPoint point);
+    static bool gridNavigationKey(UINT key);
     Offset gridOffset(GridPoint point) const;
     std::vector<Range> selectionRanges() const;
     bool hasSelection() const;
@@ -437,10 +462,10 @@ private:
     void finishRectangle();
     bool rectangleActive() const;
     std::optional<GridBox> selectedBox() const;
-    std::vector<GridBox> selectedBoxes() const;
+    std::vector<Offset> rectangleBreaks() const;
     void retainSelectionForClick();
     POINT gridScreen(GridPoint point) const;
-    void drawRectangleShade(HDC dc, Range row, int x, int y, int height) const;
+    void drawRectangleShade(HDC dc, std::size_t row, int x, int y, int height) const;
     void drawVirtualRectangle(HDC dc) const;
     bool selectParagraphOnThirdClick(POINT point);
     void indent(bool increase);
@@ -507,7 +532,7 @@ private:
     void openMenu();
     void openWindowMenu(POINT point);
     HMENU createMenu(HBRUSH brush) const;
-    void addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled = true, bool checked = false) const;
+    void addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled = true, bool checked = false, HMENU child = nullptr) const;
     void measureMenu(MEASUREITEMSTRUCT& item) const;
     void drawMenu(const DRAWITEMSTRUCT& item) const;
     void headerCommand(HeaderPart part);

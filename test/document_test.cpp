@@ -317,6 +317,14 @@ void selectionGridAndWrapping() {
     const auto soft = wrapLines(L"abc defgh", logicalRows(L"abc defgh"), 3);
     require(soft.size() == 3 && soft[0].source == Range{0, 4} && !soft[0].hyphen &&
         soft[1].source == Range{4, 6} && soft[1].hyphen, "Wrapping uses a space before breaking a word");
+    constexpr std::wstring_view wrappedText = L"abc defgh";
+    const std::vector<Range> visual{soft[0].source, soft[1].source, soft[2].source};
+    const auto acrossWrap = copyGrid(wrappedText, visual, boxRanges(wrappedText, visual, box), box);
+    require(acrossWrap.text == L"bc \ne\ngh" && acrossWrap.grid.rows.size() == 3,
+        "An Alt rectangle keeps its columns on soft-wrapped continuation rows");
+    const auto mixed = copyGridWithBreaks(wrappedText, logicalRows(wrappedText),
+        std::vector<Range>{{1, 2}, {4, 5}, {7, 8}}, {visual[0].end, visual[1].end});
+    require(mixed.text == L"b\nd\ng", "Additive selection copies visual row breaks");
     const auto hard = wrapLines(L"ab\u00a0cd", logicalRows(L"ab\u00a0cd"), 3);
     require(hard.front().hyphen && hard.front().source == Range{0, 2}, "Nonbreaking space is not a wrap opportunity");
 }

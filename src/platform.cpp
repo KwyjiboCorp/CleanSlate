@@ -43,6 +43,10 @@ const std::array<Command, actionCount> commands{{
     {L"NonbreakingSpace", L"Nonbreaking Space", {control | shift, VK_SPACE}, true},
     {L"Settings", L"Settings…", {}, false},
     {L"Close", L"Exit", {}, false},
+    {L"Liquify", L"Liquify", {}, false},
+    {L"LiquifyAll", L"Liquify all paragraphs", {}, false},
+    {L"BakeWrapping", L"Bake in wrapping", {}, false},
+    {L"BakeAll", L"Bake in all wrapping", {}, false},
 }};
 
 namespace {
@@ -235,6 +239,10 @@ Settings Settings::load(const std::filesystem::path& path) {
         }
         else if (name == L"View") settings.paged = value == L"Paged";
         else if (name == L"Wrap") settings.wrap = value != L"Off";
+        else if (name == L"WrapSnap") {
+            if (value == L"Always") settings.wrapSnap = WrapSnap::always;
+            else if (value == L"Never") settings.wrapSnap = WrapSnap::never;
+        }
         else if (name == L"Header") {
             if (value == L"Fade") settings.headerAnimation = HeaderAnimation::fade;
             else if (value == L"Slide") settings.headerAnimation = HeaderAnimation::slide;
@@ -247,12 +255,15 @@ Settings Settings::load(const std::filesystem::path& path) {
         else if (name == L"CleanOnMaximize") settings.cleanOnMaximize = value != L"Off";
         else if (name == L"DefaultCleanMode") settings.defaultClean = value == L"On";
         else if (name == L"Zoom" || name == L"WrapColumns" || name == L"Margin" || name == L"PagePadding" || name == L"InterfaceFadeRadius" ||
-                 name == L"ChromeHideDelayMs" || name == L"ChromeFadeMs" || name == L"ChromeOpacityPercent") {
+                 name == L"ChromeHideDelayMs" || name == L"ChromeFadeMs" || name == L"ChromeOpacityPercent" ||
+                 name == L"WrapPadding" || name == L"WrapSnapOffset") {
             wchar_t* end{};
             const auto number = std::wcstol(value.c_str(), &end, 10);
             if (end != value.c_str() && *end == 0) {
                 if (name == L"Zoom") settings.zoom = static_cast<int>(std::clamp(number, 25L, 200L));
                 else if (name == L"WrapColumns") settings.wrapColumns = static_cast<int>(std::clamp(number, 0L, 100000L));
+                else if (name == L"WrapPadding") settings.wrapPadding = static_cast<int>(std::clamp(number, 0L, 96L));
+                else if (name == L"WrapSnapOffset") settings.wrapSnapOffset = static_cast<int>(std::clamp(number, 0L, 100000L));
                 else if (name == L"Margin") settings.margin = static_cast<int>(std::clamp(number, 0L, 333L));
                 else if (name == L"PagePadding") settings.pagePadding = static_cast<int>(std::clamp(number, 4L, 96L));
                 else if (name == L"InterfaceFadeRadius")
@@ -286,6 +297,10 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (paged) changes += L"View=Paged\r\n";
     if (wrap) changes += L"Wrap=On\r\n";
     if (wrapColumns) changes += L"WrapColumns=" + std::to_wstring(wrapColumns) + L"\r\n";
+    if (wrapSnap == WrapSnap::always) changes += L"WrapSnap=Always\r\n";
+    if (wrapSnap == WrapSnap::never) changes += L"WrapSnap=Never\r\n";
+    if (wrapPadding != defaultWrapPadding) changes += L"WrapPadding=" + std::to_wstring(wrapPadding) + L"\r\n";
+    if (wrapSnapOffset) changes += L"WrapSnapOffset=" + std::to_wstring(wrapSnapOffset) + L"\r\n";
     if (headerAnimation == HeaderAnimation::fade) changes += L"Header=Fade\r\n";
     if (headerAnimation == HeaderAnimation::slide) changes += L"Header=Slide\r\n";
     if (pin) changes += L"Pin=On\r\n";

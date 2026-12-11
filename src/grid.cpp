@@ -11,12 +11,6 @@ Offset lineIndex(std::span<const Range> lines, Offset offset) {
         [](Offset value, Range line) { return value < line.start; }) - lines.begin() - 1);
 }
 
-Offset columnsOf(std::wstring_view line) {
-    Offset column = 0;
-    for (Offset n = 0; n < line.size(); n = nextGlyph(line, n)) column = nextColumn(line[n], column);
-    return column;
-}
-
 void addCells(std::vector<GridCell>& row, std::wstring_view part, Offset column, Offset origin) {
     for (Offset n = 0; n < part.size();) {
         const auto next = nextGlyph(part, n);
@@ -31,6 +25,12 @@ void addCells(std::vector<GridCell>& row, std::wstring_view part, Offset column,
     }
 }
 } // namespace
+
+Offset gridColumns(std::wstring_view line) {
+    Offset column = 0;
+    for (Offset n = 0; n < line.size(); n = nextGlyph(line, n)) column = nextColumn(line[n], column);
+    return column;
+}
 
 bool TextGrid::empty() const {
     return !width || std::none_of(rows.begin(), rows.end(), [](const auto& row) { return !row.empty(); });
@@ -59,7 +59,7 @@ std::wstring inlinePaste(std::wstring_view text) {
 GridPoint gridPoint(std::wstring_view text, std::span<const Range> lines, Offset offset) {
     const auto index = lineIndex(lines, offset);
     const auto line = lines[index];
-    return {index, columnsOf(segment(text, {line.start, std::min(offset, line.end)}))};
+    return {index, gridColumns(segment(text, {line.start, std::min(offset, line.end)}))};
 }
 
 Offset columnOffset(std::wstring_view line, Offset target) {
@@ -161,14 +161,18 @@ GridCopy copyGrid(std::wstring_view text, std::span<const Range> lines, std::spa
 
 GridCopy copyMixedGrid(std::wstring_view text, std::span<const Range> lines, std::span<const Range> ranges,
                        std::span<const GridBox> rectangles) {
-    auto copied = copyGrid(text, lines, ranges);
-    if (rectangles.empty() || copied.text.empty()) return copied;
-
     std::vector<Offset> breaks;
     for (const auto& box : rectangles) {
         for (auto line = box.first.line; line < box.last.line && line < lines.size(); ++line)
             breaks.push_back(lines[line].end);
     }
+    return copyGridWithBreaks(text, lines, ranges, std::move(breaks));
+}
+
+GridCopy copyGridWithBreaks(std::wstring_view text, std::span<const Range> lines, std::span<const Range> ranges,
+                           std::vector<Offset> breaks) {
+    auto copied = copyGrid(text, lines, ranges);
+    if (breaks.empty() || copied.text.empty()) return copied;
     std::sort(breaks.begin(), breaks.end());
     breaks.erase(std::unique(breaks.begin(), breaks.end()), breaks.end());
     copied.text.clear();
@@ -195,7 +199,7 @@ TextGrid textGrid(std::wstring_view text) {
     TextGrid grid;
     for (const auto span : logicalRows(text)) {
         const auto line = segment(text, span);
-        grid.width = std::max(grid.width, columnsOf(line));
+        grid.width = std::max(grid.width, gridColumns(line));
         addCells(grid.rows.emplace_back(), line, 0, 0);
     }
     return grid;

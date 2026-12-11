@@ -7,6 +7,7 @@
 #include <limits>
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <stdexcept>
 
 namespace slate {
@@ -129,31 +130,36 @@ void Editor::clearMultipleSelection() {
     retainedSelection_.reset();
     rectangleAnchor_.reset();
     rectangleBase_.clear();
-    retainedRectangles_.clear();
+    rectangleRows_.clear();
+    retainedRectangleBreaks_.clear();
+    virtualCaret_.reset();
     rectangleGrab_ = keyboardRectangle_ = movingRectangleAnchor_ = false;
 }
 
 std::optional<GridBox> Editor::selectedBox() const {
-    if (!rectangleAnchor_ || rectangleAnchor_->column == rectangleCaret_.column) return std::nullopt;
+    if (!rectangleAnchor_ || rectangleRows_.empty() || rectangleAnchor_->column == rectangleCaret_.column)
+        return std::nullopt;
     auto box = gridBox(*rectangleAnchor_, rectangleCaret_);
-    const auto last = document_.lines().size() - 1;
-    if (box.first.line > last) return std::nullopt;
-    box.last.line = std::min(box.last.line, last);
+    box.first.line = 0;
+    box.last.line = rectangleRows_.size() - 1;
     return box;
 }
 
-std::vector<GridBox> Editor::selectedBoxes() const {
-    auto boxes = retainedRectangles_;
-    if (const auto box = selectedBox()) boxes.push_back(*box);
-    return boxes;
+std::vector<Offset> Editor::rectangleBreaks() const {
+    auto breaks = retainedRectangleBreaks_;
+    if (selectedBox()) {
+        for (std::size_t row = 1; row < rectangleRows_.size(); ++row)
+            breaks.push_back(rectangleRows_[row - 1].end);
+    }
+    return breaks;
 }
 
 void Editor::retainSelectionForClick() {
     auto ranges = mergeRanges(selectionRanges());
-    auto boxes = selectedBoxes();
+    auto breaks = rectangleBreaks();
     clearMultipleSelection();
     retainedSelection_ = std::move(ranges);
-    retainedRectangles_ = std::move(boxes);
+    retainedRectangleBreaks_ = std::move(breaks);
 }
 
 void Editor::setMultipleSelection(Range active) {
@@ -164,23 +170,97 @@ void Editor::setMultipleSelection(Range active) {
     document_.select(active);
 }
 
+std::size_t Editor::gridRowCount() const {
+    return settings_.paged ? spread_.firstRows.back() : plain_.rows.size();
+}
+
+std::size_t Editor::gridRowNumber(std::size_t page, std::size_t row) const {
+    return settings_.paged ? spread_.firstRows[page] + row : row;
+}
+
+Editor::VisualRow Editor::gridRow(std::size_t line) const {
+    line = std::min(line, gridRowCount() - 1);
+    if (!settings_.paged) return {plain_.rows[line], 0, line};
+    const auto& starts = spread_.firstRows;
+    const auto page = static_cast<std::size_t>(std::upper_bound(starts.begin(), starts.end(), line) - starts.begin() - 1);
+    const auto row = line - starts[page];
+    return {pages()[page].rows[row].source, page, row};
+}
+
+GridPoint Editor::gridAt(Offset source, bool affinity) const {
+    const auto display = projection_.toDisplay(source);
+    auto page = settings_.paged ? pageAt(display) : 0;
+    if (affinity && settings_.paged && activeRow_) {
+        const auto bounds = pages()[activePage_].source();
+        if (bounds.start <= display && display <= bounds.end) page = activePage_;
+    }
+    std::size_t index = settings_.paged ? pages()[page].rowAt(display, affinity ? activeRow_ : std::nullopt)
+        : plainLineAt(display);
+    if (!settings_.paged && affinity && activeRow_ && *activeRow_ < plain_.rows.size()) {
+        const auto preferred = plain_.rows[*activeRow_];
+        if (preferred.start <= display && display <= preferred.end) index = *activeRow_;
+    }
+    const auto line = gridRowNumber(page, index);
+    const auto row = gridRow(line).text;
+    return {line, gridColumns(segment(projection_.text, {row.start, std::clamp(display, row.start, row.end)}))};
+}
+
 Offset Editor::gridOffset(GridPoint point) const {
-    const auto& lines = document_.lines();
-    const auto line = lines[std::min(point.line, lines.size() - 1)];
-    return line.start + columnOffset(segment(document_.text(), line), point.column);
+    if (point.line >= gridRowCount()) return document_.text().size();
+    const auto row = gridRow(point.line).text;
+    return projection_.toSource(row.start + columnOffset(segment(projection_.text, row), point.column));
 }
 
 GridPoint Editor::gridHit(POINT point) const {
     const auto page = settings_.paged ? pageUnder(point).value_or(activePage_) : 0;
     const auto body = settings_.paged ? pageBody(page) : plainBody();
     const auto count = settings_.paged ? pages()[page].rows.size() : plain_.rows.size();
-    const auto index = lineAtY(point.y, body.top, count);
-    const auto row = settings_.paged ? pages()[page].rows[index].source : plain_.rows[index];
-    auto grid = gridPoint(document_.text(), document_.lines(), projection_.toSource(row.start));
+    const auto extra = !settings_.paged || page + 1 == pages().size() ? 1000 : 0;
+    const auto row = lineAtY(point.y, body.top, count + extra);
     const auto pixel = std::max<LONG>(0, point.x - body.left);
-    grid.column = std::min(maxGridColumn, grid.column + static_cast<Offset>(
-        std::llround(pixel / (pageScale_ * std::max(1, asciiAdvance_)))));
-    return grid;
+    return {gridRowNumber(page, row), std::min(maxGridColumn, static_cast<Offset>(
+        std::llround(pixel / (pageScale_ * std::max(1, asciiAdvance_)))))};
+}
+
+GridPoint Editor::navigateGrid(GridPoint point, UINT key, bool structural) const {
+    const auto count = gridRowCount();
+    if (key == VK_HOME || key == VK_END) {
+        if (structural) point.line = key == VK_HOME ? 0 : count - 1;
+        point.column = key == VK_END && point.line < count ?
+            gridColumns(segment(projection_.text, gridRow(point.line).text)) : 0;
+    } else if (structural && (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN)) {
+        const auto source = gridOffset(point);
+        const auto& text = document_.text();
+        const auto line = document_.lineAt(source).line;
+        const auto& lines = document_.lines();
+        auto target = source;
+        const auto word = [](wchar_t unit) { return std::iswalnum(unit) || unit == L'_'; };
+        if (key == VK_UP) target = source == lines[line].start && line ? lines[line - 1].start : lines[line].start;
+        if (key == VK_DOWN) target = line + 1 < lines.size() ? lines[line + 1].start : text.size();
+        if (key == VK_LEFT) {
+            while (target && !word(text[target - 1])) target = previousGlyph(text, target);
+            while (target && word(text[target - 1])) target = previousGlyph(text, target);
+        }
+        if (key == VK_RIGHT) {
+            while (target < text.size() && word(text[target])) target = nextGlyph(text, target);
+            while (target < text.size() && !word(text[target])) target = nextGlyph(text, target);
+        }
+        point = gridAt(target, false);
+    } else if (key == VK_LEFT || key == VK_RIGHT) {
+        if (key == VK_LEFT && point.column) --point.column;
+        if (key == VK_RIGHT && point.column < maxGridColumn) ++point.column;
+    } else {
+        const auto step = key == VK_UP || key == VK_DOWN ? 1 :
+            static_cast<std::size_t>(std::max(1, (canvasHeight_ - canvasTop()) / plainLine_ - 1));
+        if (key == VK_UP || key == VK_PRIOR) point.line -= std::min(point.line, step);
+        else point.line = std::min(count + 999, point.line + step);
+    }
+    return point;
+}
+
+bool Editor::gridNavigationKey(UINT key) {
+    return key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN ||
+        key == VK_HOME || key == VK_END || key == VK_PRIOR || key == VK_NEXT;
 }
 
 void Editor::beginRectangle(GridPoint point, bool additive) {
@@ -189,20 +269,45 @@ void Editor::beginRectangle(GridPoint point, bool additive) {
         rectangleBase_ = std::move(*retainedSelection_);
         retainedSelection_.reset();
     } else clearMultipleSelection();
+    rectangleAdditive_ = additive;
     rectangleAnchor_ = rectangleCaret_ = point;
 }
 
 bool Editor::rectangleActive() const { return rectangleAnchor_ && (keyboardRectangle_ || rectangleGrab_); }
 
 POINT Editor::gridScreen(GridPoint point) const {
-    const auto source = gridOffset(point);
-    const auto at = caretAt(source);
-    // Cell width follows the character grid, including columns past a short row.
-    const auto actual = gridPoint(document_.text(), document_.lines(), source);
-    const auto shift = static_cast<int>(point.column) - static_cast<int>(actual.column);
-    const auto extra = point.line > actual.line ? point.line - actual.line : 0;
-    return {at.x + pageUnit(shift * std::max(1, asciiAdvance_)),
-        at.y + pageUnit(static_cast<int>(extra) * paperLine)};
+    const auto row = gridRow(point.line);
+    const auto body = settings_.paged ? pageBody(row.page) : plainBody();
+    const auto extra = point.line >= gridRowCount() ? point.line - gridRowCount() + 1 : 0;
+    return {body.left + pageUnit(static_cast<int>(point.column) * std::max(1, asciiAdvance_)),
+        body.top + pageUnit(static_cast<int>(row.row + extra) * paperLine)};
+}
+
+void Editor::revealGrid(GridPoint point) {
+    const auto caret = gridScreen(point);
+    auto to = viewportScroll_;
+    const auto left = settings_.paged ? scale(8) : marginOffset() + scale(gutterWidth + 10);
+    if (caret.x < left) to.x += caret.x - left;
+    if (caret.x + advance_ >= canvasWidth_) to.x += caret.x + advance_ - canvasWidth_ + scale(6);
+    if (caret.y < canvasTop()) to.y += caret.y - canvasTop();
+    if (caret.y + plainLine_ > canvasHeight_) to.y += caret.y + plainLine_ - canvasHeight_;
+    scrollTo(to);
+}
+
+void Editor::moveOverwriteCaret(GridPoint point) {
+    const auto row = gridRow(point.line);
+    const auto offset = gridOffset(point);
+    selectText({offset, offset});
+    selectionBackward_ = typing_ = false;
+    verticalGoal_.reset();
+    const auto columns = gridColumns(segment(projection_.text, row.text));
+    const bool softEnd = point.line + 1 < gridRowCount() && row.text.end == gridRow(point.line + 1).text.start;
+    if (point.line >= gridRowCount() || point.column > columns || (point.column == columns && softEnd))
+        virtualCaret_ = point;
+    synchronize(false, row.page, row.row);
+    layoutViewport();
+    revealGrid(point);
+    if (GetActiveWindow() == window_) SetFocus(edit_);
 }
 
 void Editor::setRectangle(GridPoint point, bool moveAnchor) {
@@ -210,47 +315,49 @@ void Editor::setRectangle(GridPoint point, bool moveAnchor) {
     if (moveAnchor) rectangleAnchor_ = point;
     else rectangleCaret_ = point;
     const auto box = gridBox(*rectangleAnchor_, rectangleCaret_);
-    auto spans = boxRanges(document_.text(), document_.lines(), box);
+    rectangleRows_.clear();
+    std::vector<Range> spans;
+    if (box.first.column < box.last.column) {
+        const auto last = std::min(gridRowCount() - 1, box.last.line);
+        for (auto line = box.first.line; line <= last; ++line) {
+            const auto row = gridRow(line).text;
+            rectangleRows_.push_back({projection_.toSource(row.start), projection_.toSource(row.end)});
+            spans.push_back({gridOffset({line, box.first.column}), gridOffset({line, box.last.column})});
+        }
+    }
     if (!rectangleBase_.empty()) {
         spans.insert(spans.end(), rectangleBase_.begin(), rectangleBase_.end());
         spans = mergeRanges(std::move(spans));
     }
     selectedRanges_ = std::move(spans);
     const auto caret = gridOffset(point);
+    const auto row = gridRow(point.line);
     document_.select({caret, caret});
     selectionBackward_ = false;
     typing_ = false;
     verticalGoal_.reset();
     clearSectionCycle();
-    synchronize(false);
+    synchronize(false, row.page, row.row);
     layoutViewport();
     if (keyboardRectangle_) {
-        const auto caretPoint = gridScreen(point);
-        auto to = viewportScroll_;
-        const auto left = settings_.paged ? scale(8) : marginOffset() + scale(gutterWidth + 10);
-        if (caretPoint.x < left) to.x += caretPoint.x - left;
-        if (caretPoint.x + advance_ >= canvasWidth_) to.x += caretPoint.x + advance_ - canvasWidth_ + scale(6);
-        if (caretPoint.y < canvasTop()) to.y += caretPoint.y - canvasTop();
-        if (caretPoint.y + plainLine_ > canvasHeight_) to.y += caretPoint.y + plainLine_ - canvasHeight_;
-        scrollTo(to);
+        revealGrid(point);
         SetFocus(edit_);
     }
 }
 
 bool Editor::rectangleKey(UINT key, unsigned modifiers) {
-    if (key != VK_LEFT && key != VK_RIGHT && key != VK_UP && key != VK_DOWN) return false;
-    if (!keyboardRectangle_) {
+    if (!gridNavigationKey(key)) return false;
+    const bool continuing = keyboardRectangle_;
+    if (!continuing) {
         const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
-        beginRectangle(gridPoint(document_.text(), document_.lines(), caret), (modifiers & control) != 0);
+        beginRectangle(virtualCaret_ ? *virtualCaret_ : gridAt(caret), (modifiers & control) != 0);
         keyboardRectangle_ = true;
     }
     const bool anchor = (modifiers & shift) != 0;
-    auto point = anchor ? *rectangleAnchor_ : rectangleCaret_;
-    if (key == VK_LEFT && point.column) --point.column;
-    if (key == VK_RIGHT && point.column < maxGridColumn) ++point.column;
-    if (key == VK_UP && point.line) --point.line;
-    if (key == VK_DOWN && point.line < document_.lines().size() + 1000) ++point.line;
-    setRectangle(point, anchor);
+    const auto point = anchor ? *rectangleAnchor_ : rectangleCaret_;
+    const bool structural = (modifiers & control) &&
+        (key == VK_HOME || key == VK_END || (continuing && !rectangleAdditive_));
+    setRectangle(navigateGrid(point, key, structural), anchor);
     return true;
 }
 
@@ -261,25 +368,18 @@ void Editor::finishRectangle() {
     repaintGutter();
 }
 
-void Editor::drawRectangleShade(HDC dc, Range row, int x, int y, int height) const {
+void Editor::drawRectangleShade(HDC dc, std::size_t row, int x, int y, int height) const {
     if (!rectangleActive()) return;
     const auto box = gridBox(*rectangleAnchor_, rectangleCaret_);
-    const auto start = gridPoint(document_.text(), document_.lines(), projection_.toSource(row.start));
-    if (start.line < box.first.line || start.line > box.last.line) return;
-    const auto sourceEnd = projection_.toSource(row.end);
-    const auto logical = document_.lines()[start.line];
-    const auto left = std::max(start.column, box.first.column);
-    const auto right = sourceEnd < logical.end ? std::min(box.last.column,
-        gridPoint(document_.text(), document_.lines(), sourceEnd).column) : box.last.column;
-    if (left >= right) return;
-    const auto pixel = [&](Offset column) { return x + pageUnit(static_cast<int>(column - start.column) * std::max(1, asciiAdvance_)); };
-    fill(dc, {pixel(left), y, pixel(right), y + height}, palette().hover);
+    if (row < box.first.line || row > box.last.line) return;
+    const auto pixel = [&](Offset column) { return x + pageUnit(static_cast<int>(column) * std::max(1, asciiAdvance_)); };
+    fill(dc, {pixel(box.first.column), y, pixel(box.last.column), y + height}, palette().hover);
 }
 
 void Editor::drawVirtualRectangle(HDC dc) const {
     if (!rectangleActive()) return;
     const auto box = gridBox(*rectangleAnchor_, rectangleCaret_);
-    const auto firstVirtual = document_.lines().size();
+    const auto firstVirtual = gridRowCount();
     if (box.last.line < firstVirtual || box.first.column >= box.last.column) return;
     const auto left = gridScreen({firstVirtual, box.first.column});
     const auto right = gridScreen({firstVirtual, box.last.column});
@@ -294,10 +394,10 @@ GridCopy Editor::copySelection(std::span<const Range> ranges, bool includeRectan
     const auto& text = document_.text();
     const auto& lines = document_.lines();
     if (!includeRectangles) return copyGrid(text, lines, ranges);
-    if (retainedRectangles_.empty() && rectangleBase_.empty()) {
-        if (const auto box = selectedBox()) return copyGrid(text, lines, ranges, box);
+    if (retainedRectangleBreaks_.empty() && rectangleBase_.empty()) {
+        if (const auto box = selectedBox()) return copyGrid(text, rectangleRows_, ranges, box);
     }
-    return copyMixedGrid(text, lines, ranges, selectedBoxes());
+    return copyGridWithBreaks(text, lines, ranges, rectangleBreaks());
 }
 
 bool Editor::writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles) {
@@ -357,6 +457,10 @@ void Editor::replaceSelected(std::wstring_view inserted) {
 
 void Editor::indent(bool increase) {
     captureSelection();
+    if (virtualCaret_) {
+        if (increase) replaceSelected(L"\t");
+        return;
+    }
     const auto ranges = selectionRanges();
     auto change = indentLines(document_.text(), document_.lines(), ranges, increase);
     if (change.text == document_.text()) return;
@@ -365,6 +469,80 @@ void Editor::indent(bool increase) {
     if (multiple) selectedRanges_ = std::move(change.ranges);
     const auto caret = multiple ? selectedRanges_.front() : change.ranges.front();
     applyGridEdit({std::move(change.text), caret});
+}
+
+void Editor::transformText(bool bake, bool whole, std::optional<Range> section) {
+    captureSelection();
+    const auto& text = document_.text();
+    const auto ranges = section ? std::vector{*section} :
+        whole ? (bake ? std::vector{Range{0, text.size()}} : document_.structure().paragraphs) :
+        mergeRanges(selectionRanges());
+    struct Edit {
+        Range range;
+        std::wstring replacement;
+        Offset resultStart{};
+    };
+    std::vector<Edit> edits;
+    if (bake) {
+        std::size_t next = 0;
+        std::optional<WrappedLine> previous;
+        const auto row = [&](WrappedLine current) {
+            if (previous && previous->source.end == current.source.start && previous->source.length()) {
+                const auto at = current.source.start;
+                while (next < ranges.size() && ranges[next].end <= at) ++next;
+                if (next < ranges.size() && ranges[next].start < at)
+                    edits.push_back({{at, at}, previous->hyphen ? L"-\n" : L"\n"});
+            }
+            previous = current;
+        };
+        if (settings_.paged) {
+            for (const auto& page : printedPages())
+                for (const auto& line : page.rows) row({line.source});
+        } else {
+            const auto columns = settings_.wrap ? wrapColumns() : storedWrapColumns();
+            for (const auto& line : wrapLines(text, document_.lines(), columns)) row(line);
+        }
+    } else {
+        for (auto range : ranges) {
+            const auto original = segment(text, range);
+            auto flattened = inlinePaste(original);
+            if (whole) {
+                if (flattened.empty()) continue;
+                // Keep the tabs that contribute to the paragraph and collection order.
+                const auto indent = document_.structure().sectionOrder({range.start, 1}) - 1;
+                flattened.insert(0, std::min(indent, original.size()), L'\t');
+            }
+            if (flattened != original) edits.push_back({range, std::move(flattened)});
+        }
+    }
+    if (edits.empty()) return;
+
+    std::wstring result;
+    result.reserve(text.size());
+    Offset cursor = 0;
+    for (auto& edit : edits) {
+        result.append(segment(text, {cursor, edit.range.start}));
+        edit.resultStart = result.size();
+        result.append(edit.replacement);
+        cursor = edit.range.end;
+    }
+    result.append(std::wstring_view(text).substr(cursor));
+    const auto map = [&](Offset source) {
+        const auto next = std::upper_bound(edits.begin(), edits.end(), source,
+            [](Offset offset, const Edit& edit) { return offset < edit.range.start; });
+        if (next == edits.begin()) return source;
+        const auto& edit = *std::prev(next);
+        if (source < edit.range.end)
+            return edit.resultStart + std::min(source - edit.range.start, edit.replacement.size());
+        return edit.resultStart + edit.replacement.size() + source - edit.range.end;
+    };
+    const auto old = section ? *section : document_.selection();
+    const Range active{map(old.start), map(old.end)};
+    auto selections = mergeRanges(selectedRanges_);
+    for (auto& range : selections) range = {map(range.start), map(range.end)};
+    clearMultipleSelection();
+    if (!section) selectedRanges_ = std::move(selections);
+    applyGridEdit({std::move(result), active});
 }
 
 const Editor::PlainLayout& Editor::visiblePlain() const { return placement_ ? placement_->plain : plain_; }
@@ -380,8 +558,19 @@ void Editor::startPlacement() {
     }
     if (grid.empty()) return;
     const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
+    auto point = gridPoint(document_.text(), document_.lines(), caret);
+    if (virtualCaret_) {
+        const auto count = gridRowCount();
+        if (virtualCaret_->line >= count) {
+            point.line += virtualCaret_->line - count + 1;
+            point.column = virtualCaret_->column;
+        } else {
+            const auto row = gridRow(virtualCaret_->line).text;
+            const auto columns = gridColumns(segment(projection_.text, row));
+            point.column += virtualCaret_->column - columns;
+        }
+    }
     placement_.emplace();
-    const auto point = gridPoint(document_.text(), document_.lines(), caret);
     placement_->position = {static_cast<std::ptrdiff_t>(point.line), static_cast<std::ptrdiff_t>(point.column)};
     placement_->grid = std::move(grid);
     refreshPlacement();

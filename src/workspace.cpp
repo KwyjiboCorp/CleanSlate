@@ -83,18 +83,28 @@ void Editor::layoutWorkspace() {
 }
 
 void Editor::layoutViewport() {
-    for (unsigned bars = 0; bars < 4; ++bars) {
-        verticalBar_ = (bars & 1) != 0;
-        horizontalBar_ = (bars & 2) != 0;
+    const bool responsiveWrap = !settings_.paged && settings_.wrap && settings_.wrapSnap != WrapSnap::never;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (!responsiveWrap) {
+            verticalBar_ = (attempt & 1) != 0;
+            horizontalBar_ = (attempt & 2) != 0;
+        }
         canvasWidth_ = std::max(0, workspaceWidth_ - (verticalBar_ ? scale(scrollbarGutter) : 0));
         canvasHeight_ = std::max(canvasTop(), workspaceHeight_ - scale(statusHeight + (horizontalBar_ ? scrollbarGutter : 0)));
         if (settings_.paged) {
             if (placement_) placement_->spread = arrangePages(placement_->pages, canvasWidth_);
             else spread_ = arrangePages(pages(), canvasWidth_);
+        } else if (settings_.wrap && plain_.columns != wrapColumns()) {
+            virtualCaret_.reset();
+            activeRow_.reset();
+            updatePlainLayout();
+            if (placement_) placement_->plain = makePlainLayout(placement_->view.text, placement_->lines);
         }
         const bool horizontal = scrollbar(true).limit > 0;
         const bool vertical = scrollbar(false).limit > 0;
-        if (horizontal == horizontalBar_ && vertical == verticalBar_) break;
+        if ((horizontal == horizontalBar_ && vertical == verticalBar_) || attempt == 3) break;
+        horizontalBar_ = horizontal;
+        verticalBar_ = vertical;
     }
     viewportScroll_.x = std::clamp<LONG>(viewportScroll_.x, 0, scrollbar(true).limit);
     viewportScroll_.y = std::clamp<LONG>(viewportScroll_.y, 0, scrollbar(false).limit);
@@ -279,8 +289,25 @@ void Editor::select(Range range, bool showCaret) {
 }
 
 void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, std::optional<std::size_t> preferredPage) {
+    std::wstring padded;
+    std::size_t trailingBreak = 0;
+    if (const auto point = std::exchange(virtualCaret_, std::nullopt);
+        point && !span.length() && span.start == gridOffset(*point) && !inserted.empty()) {
+        const auto count = gridRowCount();
+        const auto row = gridRow(point->line).text;
+        const auto columns = point->line < count ? gridColumns(segment(projection_.text, row)) : 0;
+        if (point->line >= count) padded.append(point->line - count + 1, L'\n');
+        if (point->column > columns) padded.append(point->column - columns, L' ');
+        padded.append(inserted);
+        // Keep the following visual row after the padded text at a soft-wrap boundary.
+        if (point->line + 1 < count && row.end == gridRow(point->line + 1).text.start && padded.back() != L'\n') {
+            padded += L'\n';
+            trailingBreak = 1;
+        }
+        inserted = padded;
+    }
     const bool changed = segment(document_.text(), span) != inserted;
-    const auto careted = span.start + inserted.size();
+    const auto careted = span.start + inserted.size() - trailingBreak;
     const auto now = GetTickCount64();
     const auto merge = consecutive && typing_ && now - lastEdit_ < 650 &&
         (span.start == lastCaret_ || span.end == lastCaret_);
@@ -345,7 +372,7 @@ void Editor::applyEdit() {
 }
 
 Range Editor::overtypeSpan(Range span, std::wstring_view inserted) const {
-    if (!overtyping_ || span.length()) return span;
+    if (!overtyping_ || virtualCaret_ || span.length()) return span;
     const auto& text = document_.text();
     for (Offset n = 0; n < inserted.size() && span.end < text.size() &&
          inserted[n] != L'\n' && text[span.end] != L'\n'; n = nextGlyph(inserted, n)) {
@@ -381,6 +408,10 @@ LRESULT CALLBACK Editor::editProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
 
 LRESULT Editor::editMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     if (busy() && (message == WM_CHAR || message == WM_CLEAR || message == WM_IME_STARTCOMPOSITION)) return 0;
+    if ((GetKeyState(VK_LMENU) & 0x8000) &&
+        !((GetKeyState(VK_CONTROL) | GetKeyState(VK_SHIFT)) & 0x8000) &&
+        ((message == WM_SYSKEYDOWN && wParam == 'X') ||
+         (message == WM_SYSCHAR && (wParam == L'x' || wParam == L'X')))) return 0;
     switch (message) {
     case WM_WINDOWPOSCHANGING: {
         auto& position = *reinterpret_cast<WINDOWPOS*>(lParam);
@@ -492,6 +523,8 @@ bool Editor::pageKey(UINT key, unsigned mods) {
         key == VK_HOME || key == VK_END || key == VK_PRIOR || key == VK_NEXT)) clearMultipleSelection();
     if (key == VK_INSERT && mods == 0) {
         overtyping_ = !overtyping_;
+        virtualCaret_.reset();
+        layoutViewport();
         pendingSurrogate_.reset();
         typing_ = false;
         resetCaretBlink();
@@ -501,6 +534,24 @@ bool Editor::pageKey(UINT key, unsigned mods) {
     const auto& text = document_.text();
     const auto caret = selectionBackward_ ? range.start : range.end;
     const auto anchor = selectionBackward_ ? range.end : range.start;
+    if (overtyping_ && !range.length() && !(mods & shift) && gridNavigationKey(key)) {
+        const auto current = virtualCaret_ ? *virtualCaret_ : gridAt(caret);
+        auto target = navigateGrid(current, key, (mods & control) != 0);
+        if (!virtualCaret_ && !(mods & control) && (key == VK_LEFT || key == VK_RIGHT)) {
+            // A tab occupies several cells but has a single source position.
+            const auto view = segment(projection_.text, gridRow(current.line).text);
+            if (key == VK_RIGHT && current.column < gridColumns(view))
+                target.column = nextColumn(view[columnOffset(view, current.column)], current.column);
+            else if (key == VK_LEFT && caret && current.column)
+                target = gridAt(previousGlyph(text, caret));
+        }
+        moveOverwriteCaret(target);
+        return true;
+    }
+    if (virtualCaret_ && !(mods & shift) && (key == VK_BACK || key == VK_DELETE)) {
+        if (key == VK_BACK) moveOverwriteCaret(navigateGrid(*virtualCaret_, VK_LEFT, false));
+        return true;
+    }
     const auto display = projection_.toDisplay(caret);
     auto row = settings_.paged ? pages()[activePage_].rowAt(display, activeRow_) : plainLineAt(display);
     if (!settings_.paged && activeRow_ && *activeRow_ < plain_.rows.size()) {
@@ -647,6 +698,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         const auto wrap = wrapGrip();
         if (PtInRect(&wrap, point)) {
             wrapGrab_ = true;
+            wrapGrabSnapped_ = wrapSnapped();
             wrapAnchor_ = point.x - (wrap.left + wrap.right) / 2;
             SetCapture(workspace_);
             return 0;
@@ -728,9 +780,11 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             placement_->grab.reset();
             ReleaseCapture();
         } else if (wrapGrab_) {
+            moveWrapGrip({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             wrapGrab_ = false;
             ReleaseCapture();
             saveSettings();
+            repaintGutter();
         } else if (mouseSelection_ || rectangleGrab_) {
             if (rectangleGrab_) extendPageSelection({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             finishRectangle();
@@ -763,14 +817,22 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (placement_) {
                 if (placementContains(point)) openPlacementMenu(point);
                 else finishPlacement(false);
-            } else if (handleAt(point)) openFoldMenu(point);
-            else openWorkspaceMenu(point);
+            } else {
+                const auto wrap = wrapGrip();
+                if (PtInRect(&wrap, point)) openWrapMenu(point);
+                else if (handleAt(point)) openFoldMenu(point);
+                else openWorkspaceMenu(point);
+            }
         }
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
         if (placement_) placement_->grab.reset();
-        if (wrapGrab_) { wrapGrab_ = false; saveSettings(); }
+        if (wrapGrab_) {
+            wrapGrab_ = false;
+            saveSettings();
+            repaintGutter();
+        }
         if (rectangleGrab_) finishRectangle();
         retainedSelection_.reset();
         mouseSelection_.reset();
@@ -1136,7 +1198,7 @@ void Editor::renderWorkspace() {
     }
     if (!placement_) {
         drawVirtualRectangle(dc);
-        if (keyboardRectangle_) {
+        if (keyboardRectangle_ || (virtualCaret_ && caretOn_ && GetFocus() == edit_ && !textDrop_)) {
             const auto saved = SaveDC(dc);
             IntersectClipRect(dc, 0, canvasTop(), canvasWidth_, canvasHeight_);
             const auto caret = caretBox();
