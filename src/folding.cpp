@@ -104,6 +104,7 @@ void Editor::openFoldMenu(POINT point) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     addMenuItem(menu, copySection, L"Copy");
     addMenuItem(menu, cutSection, L"Cut");
+    addMenuItem(menu, cutPlaceSection, L"Cut & Place", section.length() > 0);
     addMenuItem(menu, pasteSection, key.level > 1 ? L"Paste (replace section)" : L"Paste (replace paragraph)",
         IsClipboardFormatAvailable(CF_UNICODETEXT));
     addMenuItem(menu, removeSection, key.level > 1 ? L"Delete section" : L"Delete paragraph");
@@ -119,6 +120,7 @@ void Editor::openFoldMenu(POINT point) {
     case showSection: toggleFoldAt(key); break;
     case copySection: copy(false, section); break;
     case cutSection: copy(true, section); break;
+    case cutPlaceSection: startCutPlacement(section); break;
     case pasteSection: paste(section); break;
     case removeSection: replace(section, {}); break;
     case liquifySection: transformText(false, false, section); break;

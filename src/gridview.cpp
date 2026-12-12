@@ -548,56 +548,169 @@ void Editor::transformText(bool bake, bool whole, std::optional<Range> section) 
 const Editor::PlainLayout& Editor::visiblePlain() const { return placement_ ? placement_->plain : plain_; }
 const std::vector<Page>& Editor::visiblePages() const { return placement_ ? placement_->pages : pages(); }
 
+std::vector<WrappedLine> Editor::placementRows() {
+    std::vector<WrappedLine> rows;
+    if (settings_.paged) {
+        const auto& printed = printedPages();
+        for (const auto& page : printed)
+            for (const auto& row : page.rows) rows.push_back({row.source});
+    } else if (settings_.wrap) {
+        return wrapLines(document_.text(), document_.lines(), wrapColumns());
+    } else {
+        for (auto line : document_.lines()) rows.push_back({line});
+    }
+    return rows;
+}
+
 void Editor::startPlacement() {
+    placementClipboardDeadline_ = GetTickCount64() + 320;
+    tryPlacementClipboard();
+}
+
+void Editor::cancelPlacementClipboard() {
+    if (!placementClipboardDeadline_) return;
+    placementClipboardDeadline_ = 0;
+    KillTimer(window_, placementClipboardTimer);
+}
+
+void Editor::tryPlacementClipboard() {
+    if (!placementClipboardDeadline_) return;
+    if (busy() || rolled_ || placement_) {
+        cancelPlacementClipboard();
+        return;
+    }
     TextGrid grid;
+    bool retry = false;
     {
         const Clipboard clipboard(window_);
-        if (!clipboard.open) return;
-        grid = clipboardGrid();
-        if (grid.empty()) grid = textGrid(clipboardText());
-    }
-    if (grid.empty()) return;
-    const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
-    auto point = gridPoint(document_.text(), document_.lines(), caret);
-    if (virtualCaret_) {
-        const auto count = gridRowCount();
-        if (virtualCaret_->line >= count) {
-            point.line += virtualCaret_->line - count + 1;
-            point.column = virtualCaret_->column;
-        } else {
-            const auto row = gridRow(virtualCaret_->line).text;
-            const auto columns = gridColumns(segment(projection_.text, row));
-            point.column += virtualCaret_->column - columns;
+        if (!clipboard.open) retry = true;
+        else {
+            grid = clipboardGrid();
+            if (grid.empty()) grid = textGrid(clipboardText());
+            retry = grid.empty() && IsClipboardFormatAvailable(CF_UNICODETEXT);
         }
     }
+    // Clipboard owners may still be publishing or rendering a format when the chord arrives.
+    if (retry && GetTickCount64() < placementClipboardDeadline_ &&
+        SetTimer(window_, placementClipboardTimer, 20, nullptr)) return;
+    cancelPlacementClipboard();
+    if (grid.empty()) return;
+    captureSelection();
+    const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
+    const auto point = virtualCaret_ ? *virtualCaret_ : gridAt(caret);
+    PlacementAnchor anchor;
+    if (point.line >= gridRowCount()) {
+        anchor = {document_.text().size(), static_cast<std::ptrdiff_t>(point.column),
+            static_cast<std::ptrdiff_t>(point.line - gridRowCount() + 1)};
+    } else {
+        const auto row = gridRow(point.line).text;
+        const auto line = segment(projection_.text, row);
+        const auto at = virtualCaret_ ? columnOffset(line, point.column) :
+            std::clamp(projection_.toDisplay(caret), row.start, row.end) - row.start;
+        anchor = {projection_.toSource(row.start + at),
+            static_cast<std::ptrdiff_t>(point.column) - static_cast<std::ptrdiff_t>(gridColumns(line.substr(0, at))),
+            0, at == row.length() && at != 0};
+    }
     placement_.emplace();
-    placement_->position = {static_cast<std::ptrdiff_t>(point.line), static_cast<std::ptrdiff_t>(point.column)};
+    placement_->anchor = anchor;
     placement_->grid = std::move(grid);
     refreshPlacement();
+    movePlacement(placement_->position, true);
     SetFocus(edit_);
 }
 
-void Editor::refreshPlacement() {
+void Editor::startCutPlacement(std::optional<Range> section) {
+    cancelPlacementClipboard();
+    captureSelection();
+    auto ranges = section ? std::vector{*section} : mergeRanges(selectionRanges());
+    if (ranges.empty()) return;
+    auto rows = placementRows();
+    auto lifted = liftGrid(document_.text(), rows, ranges);
+    if (lifted.grid.empty()) return;
+    placement_.emplace();
     auto& place = *placement_;
-    const auto& original = document_.lines();
-    const auto right = !settings_.paged && settings_.wrap ? std::optional<Offset>(wrapColumns()) : std::nullopt;
-    auto composite = placeGrid(document_.text(), original, place.grid, place.position, place.mode, right);
-    place.view.text = std::move(composite.snapshot.text);
-    place.placed = std::move(composite.placed);
-    place.lines = logicalRows(place.view.text);
-    place.firstExtension = place.lines.size() > original.size() ?
-        std::optional{place.lines[original.size()].start} : std::nullopt;
+    place.grid = std::move(lifted.grid);
+    place.cut = std::move(ranges);
+    place.mode = GridMode::overlap;
+    place.position = lifted.origin;
+    place.paged = settings_.paged;
+    place.columns = !settings_.paged && settings_.wrap ? wrapColumns() : 0;
+    place.layout = stageVisualGrid(document_.text(), std::move(rows), place.cut);
+    place.anchor = placementAnchor(place.position);
+    refreshPlacement();
+    movePlacement(place.position, true);
+    SetFocus(edit_);
+}
+
+Editor::PlacementAnchor Editor::placementAnchor(GridOrigin point) const {
+    const auto& rows = placement_->layout.source;
+    const auto last = static_cast<std::ptrdiff_t>(rows.size()) - 1;
+    if (point.line < 0) return {0, point.column, point.line};
+    if (point.line > last) return {document_.text().size(), point.column, point.line - last};
+    const auto row = rows[point.line].source;
+    const auto line = segment(document_.text(), row);
+    const auto offset = columnOffset(line, static_cast<Offset>(std::max<std::ptrdiff_t>(0, point.column)));
+    return {row.start + offset, point.column - static_cast<std::ptrdiff_t>(gridColumns(line.substr(0, offset))),
+        0, offset == line.size() && !line.empty()};
+}
+
+GridOrigin Editor::placementOrigin(PlacementAnchor anchor) const {
+    const auto& rows = placement_->layout.source;
+    if (anchor.outside < 0) return {anchor.outside, anchor.column};
+    if (anchor.outside > 0) return {static_cast<std::ptrdiff_t>(rows.size()) - 1 + anchor.outside, anchor.column};
+    auto row = std::upper_bound(rows.begin(), rows.end(), anchor.source,
+        [](Offset source, const WrappedLine& candidate) { return source < candidate.source.start; }) - 1;
+    if (anchor.rowEnd && row != rows.begin() && row->source.start == anchor.source &&
+        std::prev(row)->source.end == anchor.source) --row;
+    const auto end = std::clamp(anchor.source, row->source.start, row->source.end);
+    return {row - rows.begin(), anchor.column +
+        static_cast<std::ptrdiff_t>(gridColumns(segment(document_.text(), {row->source.start, end})))};
+}
+
+void Editor::updatePlacementLayout(bool refresh) {
+    auto& place = *placement_;
+    const int columns = !settings_.paged && settings_.wrap ? wrapColumns() : 0;
+    if (place.layout.rows.empty() || place.paged != settings_.paged || place.columns != columns) {
+        place.layout = stageVisualGrid(document_.text(), placementRows(), place.cut);
+        place.paged = settings_.paged;
+        place.columns = columns;
+        place.position = placementOrigin(place.anchor);
+        refresh = true;
+    }
+    if (refresh) composePlacement();
+}
+
+int Editor::placementColumnLimit() const {
+    return settings_.paged ? std::max(1, (paperWidth - 2 * paperMargin) / std::max(1, asciiAdvance_)) :
+        settings_.wrap ? wrapColumns() : 0;
+}
+
+void Editor::composePlacement() {
+    auto& place = *placement_;
+    const auto limit = placementColumnLimit();
+    auto edit = placeGrid(place.layout.text, place.layout.rows, place.grid, place.position, place.mode,
+        limit ? std::optional<Offset>(limit) : std::nullopt);
+    const auto through = place.position.line + static_cast<std::ptrdiff_t>(place.grid.rows.size());
+    place.preview = previewGrid(place.layout, edit, static_cast<Offset>(std::max<std::ptrdiff_t>(0, through)));
+    place.view.text = std::move(edit.snapshot.text);
+    place.placed = std::move(edit.placed);
     if (settings_.paged) {
-        place.pages = printedPages();
-        if (composite.rows.length()) {
-            const auto first = std::min(composite.rows.start, original.size() - 1);
-            const auto through = composite.rows.end - 1;
-            const Range replaced{original[first].start, original[std::min(through, original.size() - 1)].end};
-            const auto end = place.lines[through].end;
-            const auto changed = makePages(segment(place.view.text, {replaced.start, end}));
-            replacePrintedLines(place.pages, changed, place.view.text, replaced, end);
+        place.pages.clear();
+        for (Offset start = 0; start < place.preview.rows.size(); start += linesPerPage) {
+            auto& page = place.pages.emplace_back();
+            page.number = place.pages.size();
+            const auto end = std::min(start + linesPerPage, place.preview.rows.size());
+            for (auto row = start; row < end; ++row) page.rows.push_back({place.preview.rows[row]});
         }
-    } else place.plain = makePlainLayout(place.view.text, place.lines);
+    } else {
+        place.plain.rows = place.preview.rows;
+        place.plain.hyphens = place.preview.hyphens;
+        place.plain.width = limit ? limit * std::max(1, asciiAdvance_) : plain_.width;
+    }
+}
+
+void Editor::refreshPlacement() {
+    updatePlacementLayout(true);
     layoutViewport();
     repaintGutter();
 }
@@ -605,15 +718,16 @@ void Editor::refreshPlacement() {
 void Editor::movePlacement(GridOrigin position, bool reveal) {
     auto& place = *placement_;
     const auto limit = static_cast<std::ptrdiff_t>(maxGridColumn);
-    const auto lines = static_cast<std::ptrdiff_t>(document_.lines().size());
+    const auto lines = static_cast<std::ptrdiff_t>(place.layout.rows.size());
     position.line = std::clamp(position.line, -limit, lines + 1000);
     position.column = std::clamp(position.column, -limit, limit);
     if (position != place.position) {
         place.position = position;
+        place.anchor = placementAnchor(position);
         refreshPlacement();
     }
     if (!reveal) return;
-    const auto point = placementScreen(position);
+    const auto point = placementScreen(place.position);
     auto scroll = viewportScroll_;
     if (point.y < canvasTop()) scroll.y += point.y - canvasTop();
     if (point.y + plainLine_ > canvasHeight_) scroll.y += point.y + plainLine_ - canvasHeight_;
@@ -624,22 +738,16 @@ void Editor::movePlacement(GridOrigin position, bool reveal) {
 }
 
 POINT Editor::placementScreen(GridOrigin point) const {
-    const auto& place = *placement_;
-    const auto last = static_cast<std::ptrdiff_t>(place.lines.size()) - 1;
-    const auto logical = std::clamp<std::ptrdiff_t>(point.line, 0, last);
-    const auto line = place.lines[logical];
-    const auto column = !settings_.paged && settings_.wrap ? std::min<std::ptrdiff_t>(point.column, wrapColumns() - 1) : point.column;
-    const auto source = point.line > last ? line.end : line.start + columnOffset(segment(place.view.text, line),
-        static_cast<Offset>(std::max<std::ptrdiff_t>(0, column)));
-    const auto page = settings_.paged ? pageIndexAt(place.pages, source) : 0;
-    const auto body = settings_.paged ? pageBody(page) : plainBody();
-    const auto& rows = place.plain.rows;
-    const auto visual = settings_.paged ? place.pages[page].rowAt(source) : static_cast<Offset>(
-        std::upper_bound(rows.begin(), rows.end(), source, [](Offset value, Range row) { return value < row.start; }) - rows.begin() - 1);
-    const auto start = settings_.paged ? place.pages[page].rows[visual].source.start : rows[visual].start;
-    const auto firstColumn = point.line > last ? 0 : gridPoint(place.view.text, place.lines, start).column;
-    return {body.left + pageUnit(static_cast<int>(point.column - static_cast<std::ptrdiff_t>(firstColumn)) * std::max(1, asciiAdvance_)),
-        body.top + pageUnit(static_cast<int>(static_cast<std::ptrdiff_t>(visual) + point.line - logical) * paperLine)};
+    std::ptrdiff_t row = point.line;
+    auto body = plainBody();
+    if (settings_.paged) {
+        const auto count = static_cast<std::ptrdiff_t>(placement_->pages.size());
+        const auto page = std::clamp<std::ptrdiff_t>(row / linesPerPage, 0, count - 1);
+        body = pageBody(static_cast<Offset>(page));
+        row -= page * linesPerPage;
+    }
+    return {body.left + pageUnit(static_cast<int>(point.column) * std::max(1, asciiAdvance_)),
+        body.top + pageUnit(static_cast<int>(row) * paperLine)};
 }
 
 GridOrigin Editor::placementHit(POINT point) const {
@@ -662,37 +770,32 @@ GridOrigin Editor::placementHit(POINT point) const {
         }
     }
     const auto body = settings_.paged ? pageBody(page) : plainBody();
-    const auto count = settings_.paged ? place.pages[page].rows.size() : place.plain.rows.size();
-    const auto visual = static_cast<std::ptrdiff_t>(std::floor((point.y - body.top) / (pageScale_ * paperLine)));
     const auto column = static_cast<std::ptrdiff_t>(
         std::llround((point.x - body.left) / (pageScale_ * std::max(1, asciiAdvance_))));
-    if (visual < 0 && !page) return {visual, column};
-    if (visual >= static_cast<std::ptrdiff_t>(count) && (!settings_.paged || page + 1 == place.pages.size()))
-        return {static_cast<std::ptrdiff_t>(place.lines.size()) + visual - static_cast<std::ptrdiff_t>(count), column};
-    const auto index = lineAtY(point.y, body.top, count);
-    const auto row = settings_.paged ? place.pages[page].rows[index].source : place.plain.rows[index];
-    const auto origin = gridPoint(place.view.text, place.lines, row.start);
-    return {static_cast<std::ptrdiff_t>(origin.line), static_cast<std::ptrdiff_t>(origin.column) + column};
+    const auto distance = point.y - body.top;
+    auto visual = static_cast<std::ptrdiff_t>(std::floor(distance / (pageScale_ * paperLine)));
+    if (distance >= pageUnit(static_cast<int>(visual + 1) * paperLine)) ++visual;
+    if (settings_.paged) {
+        if (page > 0) visual = std::max<std::ptrdiff_t>(0, visual);
+        if (page + 1 < place.pages.size()) visual = std::min<std::ptrdiff_t>(linesPerPage - 1, visual);
+    }
+    return {static_cast<std::ptrdiff_t>(page) * linesPerPage + visual, column};
 }
 
 bool Editor::placementPress(POINT point) {
     if (!placement_) return false;
-    if (!placementContains(point)) {
-        finishPlacement(true);
-        return false;
-    }
-    placement_->grab = placementHit(point);
+    if (!placementContains(point)) return !finishPlacement(true);
+    const auto hit = placementHit(point);
+    const auto origin = placement_->position;
+    placement_->grab = GridOrigin{hit.line - origin.line, hit.column - origin.column};
     SetCapture(workspace_);
     return true;
 }
 
 void Editor::placementDrag(POINT point) {
-    auto& place = *placement_;
     const auto target = placementHit(point);
-    const auto before = *place.grab;
-    movePlacement({place.position.line + target.line - before.line, place.position.column + target.column - before.column});
-    // A changed line can reflow the preview underneath the drag.
-    place.grab = placementHit(point);
+    const auto grab = *placement_->grab;
+    movePlacement({target.line - grab.line, target.column - grab.column});
 }
 
 std::vector<Editor::PlacementSlice> Editor::placementSlices() const {
@@ -700,68 +803,46 @@ std::vector<Editor::PlacementSlice> Editor::placementSlices() const {
     const auto& place = *placement_;
     const auto origin = place.position;
     const auto right = origin.column + static_cast<std::ptrdiff_t>(place.grid.width);
-    const auto last = origin.line + static_cast<std::ptrdiff_t>(place.grid.rows.size());
-    const auto existing = static_cast<std::ptrdiff_t>(document_.lines().size());
+    const auto end = origin.line + static_cast<std::ptrdiff_t>(place.grid.rows.size());
     const auto step = std::max(1, asciiAdvance_);
-    const auto wrap = !settings_.paged && settings_.wrap ? wrapColumns() : 0;
-    const auto add = [&](const RECT& body, std::ptrdiff_t row, std::ptrdiff_t start, std::ptrdiff_t end,
-                         bool first, bool final, LONG y, LONG height) {
-        if (row < origin.line || row >= last || y + height <= canvasTop() || y >= canvasHeight_) return;
-        if (wrap && start >= wrap) return;
-        const auto left = first ? origin.column : std::max(origin.column, start);
-        const auto endColumn = final || (wrap && end >= wrap) ? right : std::min(right, end);
-        if (left >= endColumn) return;
-        const auto x = [&](std::ptrdiff_t c) { return body.left + pageUnit(static_cast<int>(c - start) * step); };
-        const RECT bounds{x(left), y, x(endColumn), y + height};
+    const auto limit = placementColumnLimit();
+    const auto add = [&](const RECT& body, std::ptrdiff_t row, LONG y, LONG height) {
+        if (row < origin.line || row >= end || y + height <= canvasTop() || y >= canvasHeight_) return;
+        const auto x = [&](std::ptrdiff_t c) { return body.left + pageUnit(static_cast<int>(c) * step); };
+        const RECT bounds{x(origin.column), y, x(right), y + height};
         if (bounds.right <= 0 || bounds.left >= canvasWidth_) return;
         RECT solid{};
-        if (row >= 0 && row < existing) {
-            const LONG columnLimit = wrap ? x(wrap) : body.right;
+        if (row >= 0) {
+            const LONG columnLimit = limit ? x(limit) : body.right;
             solid = {std::max(body.left, bounds.left), bounds.top,
                 std::min({columnLimit, body.right, bounds.right, static_cast<LONG>(canvasWidth_)}), bounds.bottom};
         }
-        slices.push_back({bounds, solid, static_cast<Offset>(row - origin.line), left, endColumn, start, body.left});
+        slices.push_back({bounds, solid, static_cast<Offset>(row - origin.line), body.left});
     };
-    const auto collect = [&](const RECT& body, std::size_t count, const Page* page) {
-        const auto first = lineAtY(canvasTop(), body.top, count);
-        for (auto n = first; n < count; ++n) {
+    const auto collect = [&](const RECT& body, std::ptrdiff_t offset, std::ptrdiff_t count) {
+        const auto low = std::max<std::ptrdiff_t>(0, origin.line - offset);
+        const auto high = std::min(end - offset, count);
+        if (low >= high) return;
+        const auto first = std::max(low, static_cast<std::ptrdiff_t>(lineAtY(canvasTop(), body.top, static_cast<Offset>(count))));
+        for (auto n = first; n < high; ++n) {
             const auto y = body.top + pageUnit(static_cast<int>(n) * paperLine);
             if (y >= canvasHeight_) break;
-            const auto row = page ? page->rows[n].source : place.plain.rows[n];
-            const auto start = gridPoint(place.view.text, place.lines, row.start);
-            const auto line = place.lines[start.line];
-            const auto end = gridPoint(place.view.text, place.lines, row.end);
-            add(body, static_cast<std::ptrdiff_t>(start.line), start.column, end.column,
-                row.start == line.start, row.end == line.end, y,
-                body.top + pageUnit(static_cast<int>(n + 1) * paperLine) - y);
+            add(body, offset + n, y, body.top + pageUnit(static_cast<int>(n + 1) * paperLine) - y);
         }
     };
-    // These rows belong only to the outline, even when the candidate text is fully clipped.
-    const auto addVirtual = [&](const RECT& body, std::ptrdiff_t first, std::ptrdiff_t stop, LONG top) {
-        if (first >= stop) return;
-        auto y = top;
-        const auto pitch = std::max(1, plainLine_);
-        if (y < canvasTop() - pitch) {
-            const auto skip = (canvasTop() - pitch - y) / pitch;
-            first += skip;
-            y += skip * pitch;
-        }
-        for (auto row = first; row < stop && y < canvasHeight_; ++row, y += pitch)
-            add(body, row, 0, 0, true, true, y, pitch);
-    };
-    const auto firstBody = settings_.paged ? pageBody(0) : plainBody();
-    const auto virtualTop = std::min<std::ptrdiff_t>(0, origin.line);
-    addVirtual(firstBody, virtualTop, std::min<std::ptrdiff_t>(0, last),
-        firstBody.top + pageUnit(static_cast<int>(virtualTop) * paperLine));
+    if (origin.line < 0) {
+        const auto body = settings_.paged ? pageBody(0) : plainBody();
+        const int pitch = std::max(1, plainLine_);
+        const auto from = std::max(origin.line, static_cast<std::ptrdiff_t>((canvasTop() - body.top) / pitch - 1));
+        for (auto row = from; row < std::min<std::ptrdiff_t>(0, end); ++row)
+            add(body, row, body.top + pageUnit(static_cast<int>(row) * paperLine), pitch);
+    }
     if (settings_.paged) {
-        for (auto i = firstVisiblePage(place.spread); i < place.pages.size() && pageRect(i).top < canvasHeight_; ++i)
-            collect(pageBody(i), place.pages[i].rows.size(), &place.pages[i]);
-    } else collect(plainBody(), place.plain.rows.size(), nullptr);
-    const auto lastBody = settings_.paged ? pageBody(place.pages.size() - 1) : plainBody();
-    const auto count = settings_.paged ? place.pages.back().rows.size() : place.plain.rows.size();
-    const auto after = static_cast<std::ptrdiff_t>(place.lines.size());
-    addVirtual(lastBody, std::max(after, origin.line), last,
-        lastBody.top + pageUnit(static_cast<int>(count + std::max<std::ptrdiff_t>(0, origin.line - after)) * paperLine));
+        for (auto page = firstVisiblePage(place.spread); page < place.pages.size() && pageRect(page).top < canvasHeight_; ++page)
+            collect(pageBody(page), static_cast<std::ptrdiff_t>(page) * linesPerPage, place.pages[page].rows.size());
+    } else {
+        collect(plainBody(), 0, static_cast<std::ptrdiff_t>(place.preview.rows.size()));
+    }
     return slices;
 }
 
@@ -783,6 +864,7 @@ void Editor::drawPlacement(HDC dc) const {
     SetBkMode(dc, TRANSPARENT);
 
     // Tint only the part of the footprint outside the writable document.
+    const auto& place = *placement_;
     const auto pixelDC = CreateCompatibleDC(dc);
     const auto pixel = pixelDC ? CreateCompatibleBitmap(dc, 1, 1) : nullptr;
     if (pixel) {
@@ -792,28 +874,24 @@ void Editor::drawPlacement(HDC dc) const {
             const auto clip = SaveDC(dc);
             if (!IsRectEmpty(&slice.solid))
                 ExcludeClipRect(dc, slice.solid.left, slice.solid.top, slice.solid.right, slice.solid.bottom);
-            const auto tint = [&](std::ptrdiff_t from, std::ptrdiff_t to) {
-                from = std::max(from, slice.first);
-                to = std::min(to, slice.last);
-                if (from >= to) return;
-                const auto x = [&](std::ptrdiff_t column) {
-                    return slice.textLeft + pageUnit(static_cast<int>(column - slice.visualColumn) * std::max(1, asciiAdvance_));
+            const auto tint = [&](Offset from, Offset to) {
+                const auto x = [&](Offset column) {
+                    const auto cell = place.position.column + static_cast<std::ptrdiff_t>(column);
+                    return slice.textLeft + pageUnit(static_cast<int>(cell) * std::max(1, asciiAdvance_));
                 };
                 const auto left = x(from);
                 const auto width = x(to) - left;
                 if (width > 0) AlphaBlend(dc, left, slice.bounds.top, width, slice.bounds.bottom - slice.bounds.top,
                     pixelDC, 0, 0, 1, 1, {AC_SRC_OVER, 0, 22, 0});
             };
-            const auto& place = *placement_;
-            if (place.mode == GridMode::fill) tint(slice.first, slice.last);
+            if (place.mode == GridMode::fill) tint(0, place.grid.width);
             else {
                 const auto& row = place.grid.rows[slice.gridRow];
-                auto cell = std::lower_bound(row.begin(), row.end(), slice.first - place.position.column,
-                    [](const GridCell& entry, std::ptrdiff_t value) { return static_cast<std::ptrdiff_t>(entry.column) < value; });
-                while (cell != row.end() && place.position.column + static_cast<std::ptrdiff_t>(cell->column) < slice.last) {
-                    const auto from = place.position.column + static_cast<std::ptrdiff_t>(cell->column);
+                auto cell = row.begin();
+                while (cell != row.end()) {
+                    const auto from = cell->column;
                     auto to = from + 1;
-                    while (++cell != row.end() && place.position.column + static_cast<std::ptrdiff_t>(cell->column) == to) ++to;
+                    while (++cell != row.end() && cell->column == to) ++to;
                     tint(from, to);
                 }
             }
@@ -859,26 +937,43 @@ void Editor::drawPlacement(HDC dc) const {
     RestoreDC(dc, saved);
 }
 
-void Editor::finishPlacement(bool apply) {
-    if (!placement_) return;
+bool Editor::finishPlacement(bool apply) {
+    if (!placement_) return true;
+    bool bake = false;
+    if (apply && placement_->preview.touchesWrap) {
+        const auto answer = MessageBoxW(window_, L"Some target lines wrap dynamically. Bake-in the wrapping to preserve layout?",
+            L"Paste & Place", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (answer != IDYES && answer != IDNO) {
+            SetFocus(edit_);
+            return false;
+        }
+        bake = answer == IDYES;
+    }
     auto place = std::move(*placement_);
     placement_.reset();
     if (GetCapture() == workspace_) ReleaseCapture();
-    if (apply && !place.placed.empty()) {
+    if (apply && (!place.placed.empty() || !place.cut.empty())) {
+        auto edit = commitVisualGrid(place.layout, place.preview,
+            {{std::move(place.view.text), document_.selection()}, std::move(place.placed), {}}, bake);
         clearMultipleSelection();
-        const auto first = place.placed.front();
-        if (place.placed.size() > 1) selectedRanges_ = std::move(place.placed);
-        applyGridEdit({std::move(place.view.text), first});
+        if (edit.placed.empty()) {
+            const auto caret = std::min(place.cut.front().start, edit.snapshot.text.size());
+            edit.snapshot.selection = {caret, caret};
+        } else if (edit.placed.size() > 1) {
+            selectedRanges_ = std::move(edit.placed);
+        }
+        applyGridEdit(std::move(edit.snapshot));
     }
     layoutViewport();
     repaintGutter();
+    SetFocus(edit_);
+    return true;
 }
 
 bool Editor::resolvePlacement() {
     if (!placement_) return true;
     const auto answer = MessageBoxW(window_, L"Apply changes?", L"Paste & Place", MB_YESNOCANCEL | MB_ICONQUESTION);
     if (answer != IDYES && answer != IDNO) return false;
-    finishPlacement(answer == IDYES);
-    return true;
+    return finishPlacement(answer == IDYES);
 }
 } // namespace slate

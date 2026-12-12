@@ -6,6 +6,10 @@
 
 namespace slate {
 namespace {
+bool cuttableGlyph(wchar_t unit) {
+    return unit != L' ' && unit != L'\t' && unit != L'\u00a0';
+}
+
 Offset lineIndex(std::span<const Range> lines, Offset offset) {
     return static_cast<Offset>(std::upper_bound(lines.begin(), lines.end(), offset,
         [](Offset value, Range line) { return value < line.start; }) - lines.begin() - 1);
@@ -404,6 +408,128 @@ std::vector<WrappedLine> wrapLines(std::wstring_view text, std::span<const Range
             start = end;
         }
     }
+    return result;
+}
+bool VisualGrid::continued(Offset row) const {
+    return row > 0 && row < source.size() && source[row - 1].source.end == source[row].source.start;
+}
+
+VisualGrid stageVisualGrid(std::wstring_view text, std::vector<WrappedLine> rows, std::span<const Range> cut) {
+    VisualGrid layout{std::move(rows), {}, {}};
+    layout.text.reserve(text.size());
+    layout.rows.reserve(layout.source.size());
+    auto selection = cut.begin();
+    for (const auto& visual : layout.source) {
+        const auto row = visual.source;
+        if (!layout.rows.empty()) layout.text += L'\n';
+        const auto start = layout.text.size();
+        while (selection != cut.end() && selection->end <= row.start) ++selection;
+        if (selection == cut.end() || selection->start >= row.end) layout.text.append(segment(text, row));
+        else {
+            for (auto pos = row.start; pos < row.end;) {
+                const auto end = nextGlyph(text, pos);
+                while (selection != cut.end() && selection->end <= pos) ++selection;
+                const auto unit = text[pos];
+                if (selection != cut.end() && selection->start < end && cuttableGlyph(unit))
+                    layout.text += L'\u00a0';
+                else layout.text.append(segment(text, {pos, end}));
+                pos = end;
+            }
+        }
+        layout.rows.push_back({start, layout.text.size()});
+    }
+    return layout;
+}
+
+LiftedGrid liftGrid(std::wstring_view text, std::span<const WrappedLine> rows, std::span<const Range> ranges) {
+    LiftedGrid lift;
+    if (ranges.empty()) return lift;
+    const auto first = std::lower_bound(rows.begin(), rows.end(), ranges.front().start,
+        [](const WrappedLine& row, Offset offset) { return row.source.end <= offset; });
+    Offset left = std::numeric_limits<Offset>::max();
+    Offset right = 0, top = 0;
+    auto selection = ranges.begin();
+    for (auto row = first; row != rows.end() && selection != ranges.end(); ++row) {
+        while (selection != ranges.end() && selection->end <= row->source.start) ++selection;
+        if (selection == ranges.end()) break;
+        if (selection->start >= row->source.end) continue;
+        Offset column = 0;
+        for (auto pos = row->source.start; pos < row->source.end && selection != ranges.end();) {
+            const auto next = nextGlyph(text, pos);
+            while (selection != ranges.end() && selection->end <= pos) ++selection;
+            const auto unit = text[pos];
+            if (selection != ranges.end() && selection->start < next && cuttableGlyph(unit)) {
+                const auto line = static_cast<Offset>(row - rows.begin());
+                if (lift.grid.rows.empty()) top = line;
+                if (lift.grid.rows.size() <= line - top) lift.grid.rows.resize(line - top + 1);
+                lift.grid.rows[line - top].push_back({column, std::wstring(segment(text, {pos, next}))});
+                left = std::min(left, column);
+                right = std::max(right, column + 1);
+            }
+            column = nextColumn(unit, column);
+            pos = next;
+        }
+    }
+    if (lift.grid.rows.empty()) return lift;
+    lift.origin = {static_cast<std::ptrdiff_t>(top), static_cast<std::ptrdiff_t>(left)};
+    lift.grid.width = right - left;
+    for (auto& row : lift.grid.rows)
+        for (auto& cell : row) cell.column -= left;
+    return lift;
+}
+
+GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset previewRows) {
+    auto& text = edit.snapshot.text;
+    GridPreview preview;
+    preview.rows = logicalRows(text);
+    preview.keptRows = preview.rows.size();
+    preview.bakeAfter.resize(layout.rows.size());
+    auto placement = edit.placed.begin();
+    for (Offset head = 0; head < layout.rows.size();) {
+        auto after = head + 1;
+        while (layout.continued(after)) ++after;
+        for (auto row = head + 1; row < after; ++row) {
+            const auto target = preview.rows[row];
+            while (placement != edit.placed.end() && placement->end <= target.start) ++placement;
+            if (placement != edit.placed.end() && placement->start < target.end) {
+                std::fill(preview.bakeAfter.begin() + head, preview.bakeAfter.begin() + after - 1, true);
+                preview.touchesWrap = true;
+                break;
+            }
+        }
+        head = after;
+    }
+    preview.rows.reserve(std::max(previewRows, preview.rows.size()));
+    while (preview.rows.size() < previewRows) {
+        text += L'\n';
+        preview.rows.push_back({text.size(), text.size()});
+    }
+    preview.hyphens.resize(preview.rows.size());
+    for (Offset i = 0; i < layout.source.size(); ++i) {
+        if (!layout.source[i].hyphen) continue;
+        const auto original = segment(layout.text, layout.rows[i]);
+        const auto current = segment(text, preview.rows[i]);
+        preview.hyphens[i] = gridColumns(current) <= gridColumns(original);
+    }
+    return preview;
+}
+
+GridEdit commitVisualGrid(const VisualGrid& layout, const GridPreview& preview, const GridEdit& edit, bool bake) {
+    GridEdit result;
+    auto& text = result.snapshot.text;
+    text.reserve(edit.snapshot.text.size());
+    auto placed = edit.placed.begin();
+    for (Offset row = 0; row < preview.keptRows; ++row) {
+        const auto line = preview.rows[row];
+        for (; placed != edit.placed.end() && placed->start < line.end; ++placed) {
+            result.placed.push_back({text.size() + placed->start - line.start, text.size() + placed->end - line.start});
+        }
+        text.append(segment(edit.snapshot.text, line));
+        if (bake && row < preview.bakeAfter.size() && preview.bakeAfter[row] && preview.hyphens[row]) text += L'-';
+        if (row + 1 < preview.keptRows &&
+            (!layout.continued(row + 1) || (bake && preview.bakeAfter[row]))) text += L'\n';
+    }
+    if (!result.placed.empty()) result.snapshot.selection = result.placed.front();
     return result;
 }
 } // namespace slate

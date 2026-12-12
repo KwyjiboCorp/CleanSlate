@@ -317,6 +317,7 @@ LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (wParam == themeTimer) updateTheme();
         if (wParam == sectionClickTimer) applySectionClick();
         if (wParam == textDragTimer) textDragTick();
+        if (wParam == placementClipboardTimer) tryPlacementClipboard();
         return 0;
     case WM_MEASUREITEM:
         measureMenu(*reinterpret_cast<MEASUREITEMSTRUCT*>(lParam));
@@ -427,6 +428,11 @@ bool Editor::preTranslate(const MSG& message) {
         return false;
     }
     const auto mods = modifiers();
+    const bool modifierKey = (key >= VK_SHIFT && key <= VK_MENU) || (key >= VK_LSHIFT && key <= VK_RMENU);
+    if (placementClipboardDeadline_ && !modifierKey && !(key == 'V' && mods == (control | alt))) {
+        cancelPlacementClipboard();
+        if (key == VK_ESCAPE) return true;
+    }
     if (placement_) {
         if (key == VK_RETURN && mods == 0) { finishPlacement(true); return true; }
         if (key == VK_ESCAPE) { finishPlacement(false); return true; }
@@ -466,6 +472,8 @@ bool Editor::preTranslate(const MSG& message) {
         replaceSelected(mods == shift ? L"\n " : L"\n");
         return true;
     }
+    if ((mods == (control | alt)) && (key == 'V' || key == 'X') && (message.lParam & (1L << 30)) &&
+        !(GetKeyState(VK_RMENU) & 0x8000)) return true;
     if (shortcut(key)) return true;
     if ((key == VK_F10 && modifiers() == 0) || (key == VK_SPACE && modifiers() == alt)) {
         openMenu();
@@ -636,27 +644,35 @@ void Editor::print(bool pdf) {
 }
 
 void Editor::switchView() {
-    if (!resolvePlacement()) return;
-    captureSelection();
-    const auto range = document_.selection();
-    auto source = selectionBackward_ ? range.start : range.end;
-    auto anchor = caretAt(source, activePage_).y;
-    if (anchor < canvasTop() || anchor + plainLine_ > canvasHeight_) {
-        if (settings_.paged) {
-            for (auto page = firstVisiblePage(spread_); page < pages().size(); ++page) {
-                const auto body = pageBody(page);
-                if (body.top >= canvasHeight_) break;
-                if (body.bottom <= canvasTop() || body.right <= 0 || body.left >= canvasWidth_) continue;
-                source = offsetAt({body.left, std::max<LONG>(canvasTop(), body.top)}, page).offset;
-                anchor = caretAt(source, page).y;
-                break;
+    Offset source{};
+    LONG anchor{};
+    if (placement_) {
+        anchor = placementScreen(placement_->position).y;
+        placement_->grab.reset();
+        if (GetCapture() == workspace_) ReleaseCapture();
+    } else {
+        captureSelection();
+        const auto range = document_.selection();
+        source = selectionBackward_ ? range.start : range.end;
+        anchor = caretAt(source, activePage_).y;
+        if (anchor < canvasTop() || anchor + plainLine_ > canvasHeight_) {
+            if (settings_.paged) {
+                for (auto page = firstVisiblePage(spread_); page < pages().size(); ++page) {
+                    const auto body = pageBody(page);
+                    if (body.top >= canvasHeight_) break;
+                    if (body.bottom <= canvasTop() || body.right <= 0 || body.left >= canvasWidth_) continue;
+                    source = offsetAt({body.left, std::max<LONG>(canvasTop(), body.top)}, page).offset;
+                    anchor = caretAt(source, page).y;
+                    break;
+                }
+            } else {
+                const auto body = plainBody();
+                source = offsetAt({body.left, canvasTop()}, 0).offset;
+                anchor = caretAt(source).y;
             }
-        } else {
-            const auto body = plainBody();
-            source = offsetAt({body.left, canvasTop()}, 0).offset;
-            anchor = caretAt(source).y;
         }
     }
+
     virtualCaret_.reset();
     settings_.paged = !settings_.paged;
     InvalidateRect(window_, nullptr, FALSE);
@@ -665,7 +681,15 @@ void Editor::switchView() {
     viewportScroll_ = {};
     layoutWorkspace();
     synchronize(false);
-    scrollTo(false, caretAt(source).y - std::max<LONG>(canvasTop() + scale(6), anchor));
+    if (placement_) {
+        const auto target = placementScreen(placement_->position);
+        const auto visible = std::clamp<LONG>(anchor, canvasTop(), std::max(canvasTop(), canvasHeight_ - plainLine_));
+        scrollTo(false, target.y - visible);
+        movePlacement(placement_->position, true);
+        SetFocus(edit_);
+    } else {
+        scrollTo(false, caretAt(source).y - std::max<LONG>(canvasTop() + scale(6), anchor));
+    }
     saveSettings();
 }
 
@@ -737,7 +761,8 @@ void Editor::paste(std::optional<Range> section, bool oneLine) {
 bool Editor::run(Action action) {
     if (busy()) return false;
     try {
-        if (!resolvePlacement()) return true;
+        if (action != Action::pastePlace) cancelPlacementClipboard();
+        if (action != Action::view && !resolvePlacement()) return true;
         switch (action) {
         case Action::newFile: if (confirmClose()) reset(); break;
         case Action::open:
@@ -765,6 +790,7 @@ bool Editor::run(Action action) {
         case Action::paste: paste(); break;
         case Action::pasteInline: paste(std::nullopt, true); break;
         case Action::pastePlace: startPlacement(); break;
+        case Action::cutPlace: startCutPlacement(); break;
         case Action::erase: pageKey(VK_DELETE, 0); break;
         case Action::indent: indent(true); break;
         case Action::outdent: indent(false); break;

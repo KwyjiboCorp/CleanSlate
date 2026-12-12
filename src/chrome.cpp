@@ -463,6 +463,7 @@ void Editor::drawMenu(const DRAWITEMSTRUCT& item) const {
     std::wstring shortcut;
     if (item.itemID >= menuBase && item.itemID < menuBase + actionCount)
         shortcut = chordName(settings_.keys[item.itemID - menuBase]);
+    if (item.itemID == cutPlaceSection) shortcut = chordName(settings_.keys[index(Action::cutPlace)]);
     if (item.itemID == placementApply) shortcut = L"Enter";
     if (item.itemID == placementCancel) shortcut = L"Esc";
     const auto colors = palette();
@@ -537,9 +538,11 @@ void Editor::openMenu() {
     add(Action::undo, document_.canUndo());
     add(Action::redo, document_.canRedo());
     add(Action::cut, hasSelection());
+    add(Action::cutPlace, hasSelection());
     add(Action::copy, hasSelection());
     add(Action::paste, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::pasteInline, IsClipboardFormatAvailable(CF_UNICODETEXT));
+    add(Action::pastePlace, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::selectAll);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::view);
@@ -579,6 +582,7 @@ void Editor::openWorkspaceMenu(POINT point) {
     add(Action::redo, document_.canRedo());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::cut, hasSelection());
+    add(Action::cutPlace, hasSelection());
     add(Action::copy, hasSelection());
     add(Action::paste, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::pasteInline, IsClipboardFormatAvailable(CF_UNICODETEXT));
@@ -748,7 +752,7 @@ LRESULT Editor::headerMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_LBUTTONDOWN: {
-        finishPlacement(true);
+        cancelPlacementClipboard();
         const auto part = headerPart(point);
         if (part == HeaderPart::caption && !maximized_) {
             POINT screen = point;
@@ -825,7 +829,6 @@ LRESULT Editor::statusMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: renderStatus(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_LBUTTONDOWN:
-        finishPlacement(true);
         if (PtInRect(&track, point)) {
             zoomGrab_ = true;
             SetCapture(status_);

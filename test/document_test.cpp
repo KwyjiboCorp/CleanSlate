@@ -328,6 +328,47 @@ void selectionGridAndWrapping() {
     const auto hard = wrapLines(L"ab\u00a0cd", logicalRows(L"ab\u00a0cd"), 3);
     require(hard.front().hyphen && hard.front().source == Range{0, 2}, "Nonbreaking space is not a wrap opportunity");
 }
+void visualGridPlacement() {
+    constexpr std::wstring_view text = L"abcd efgh ijkl\nother\n123456789";
+    const auto layout = stageVisualGrid(text, wrapLines(text, logicalRows(text), 6));
+    require(!layout.continued(0) && layout.continued(1) && layout.continued(2) &&
+        !layout.continued(3), "Only continuation rows have dynamic targets");
+
+    auto previewing = placeGrid(layout.text, layout.rows, textGrid(L"XY"), {1, 1}, GridMode::overlap, 6);
+    const auto preview = previewGrid(layout, previewing, 8);
+    require(preview.touchesWrap && segment(previewing.snapshot.text, preview.rows[1]) == L"eXYh " &&
+        preview.rows.size() == 8 && preview.keptRows == layout.rows.size(),
+        "Visual paste edits a wrapped continuation and extends preview-only rows");
+    auto applied = commitVisualGrid(layout, preview, previewing, false);
+    require(applied.snapshot.text == L"abcd eXYh ijkl\nother\n123456789" &&
+        applied.snapshot.selection == Range{6, 8}, "Declining bake preserves the physical line breaks and selection");
+    applied = commitVisualGrid(layout, preview, previewing, true);
+    require(applied.snapshot.text == L"abcd \neXYh \nijkl\nother\n123456789" &&
+        applied.snapshot.selection == Range{7, 9}, "Baking preserves only the affected logical line's visual breaks");
+
+    auto head = placeGrid(layout.text, layout.rows, textGrid(L"X"), {}, GridMode::overlap, 6);
+    require(!previewGrid(layout, head, 0).touchesWrap, "The first segment of a wrapped line is a regular target");
+    auto end = placeGrid(layout.text, layout.rows, textGrid(L"X"), {5, 1}, GridMode::overlap, 6);
+    const auto endPreview = previewGrid(layout, end, 0);
+    require(commitVisualGrid(layout, endPreview, end, true).snapshot.text ==
+        L"abcd efgh ijkl\nother\n12345-\n6X89", "Baking materializes a displayed hyphen on an affected line");
+
+    constexpr Range chosen[]{{1, 2}, {6, 8}, {9, 10}};
+    const auto lifted = liftGrid(text, layout.source, chosen);
+    auto cut = stageVisualGrid(text, layout.source, chosen);
+    require(lifted.origin == GridOrigin{0, 1} && lifted.grid.width == 2 &&
+        lifted.grid.rows[0].size() == 1 && lifted.grid.rows[1].size() == 2 && cut.text.starts_with(L"a\u00a0cd \ne\u00a0\u00a0h "),
+        "Alt-cut lifts visual cells, replaces only ink with nonbreaking spaces and preserves gaps");
+    auto original = placeGrid(cut.text, cut.rows, lifted.grid, lifted.origin, GridMode::overlap, 6);
+    const auto originalPreview = previewGrid(cut, original, 0);
+    require(commitVisualGrid(cut, originalPreview, original, false).snapshot.text == text,
+        "An unmoved Alt-cut restores its source cells exactly");
+    auto moved = placeGrid(cut.text, cut.rows, lifted.grid, {6, 1}, GridMode::overlap, 6);
+    const auto movedPreview = previewGrid(cut, moved, 9);
+    require(commitVisualGrid(cut, movedPreview, moved, false).snapshot.text ==
+        L"a\u00a0cd e\u00a0\u00a0h ijkl\nother\n123456789\n b\n fg", "Alt-cut moves below EOF without committing preview-only rows");
+}
+
 void pasteCompositingAndHandles() {
     const TextGrid sparse{3, {{{0, L"A"}, {2, L"C"}}, {}, {{1, L"X"}}, {}}};
     const auto fill = compose(L"12345\nxy zq\nuvwxy", sparse, {0, 1}, GridMode::fill);
@@ -426,6 +467,7 @@ int main() {
         indentationAndSeparators();
         selectionGridAndWrapping();
         pasteCompositingAndHandles();
+        visualGridPlacement();
         inlineClipboardAndMultiMove();
         std::cout << "Passed structure, move, pagination and edit-history checks.\n";
     } catch (const std::exception& error) {

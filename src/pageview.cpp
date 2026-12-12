@@ -335,17 +335,19 @@ void Editor::drawRows(HDC dc, const RECT& body, std::size_t count, const Page* p
         }
         const auto selected = placement_ ? std::span<const Range>(placement_->placed) : std::span<const Range>(displayed);
         const auto& plain = visiblePlain();
-        const auto firstGridRow = rectangleActive() && page && !placement_ ?
-            gridRowNumber(static_cast<std::size_t>(page - pages().data()), 0) : 0;
+        const auto firstGridRow = page && placement_ ? (page->number - 1) * linesPerPage :
+            page && rectangleActive() ? gridRowNumber(static_cast<std::size_t>(page - pages().data()), 0) : 0;
+        const auto wrapTint = dark_ ? RGB(76, 82, 111) : RGB(214, 218, 241);
         for (auto line = lineAtY(dirty.top, body.top, count); line < count; ++line) {
             const auto y = body.top + pageUnit(static_cast<int>(line) * paperLine);
             if (y >= dirty.bottom) break;
             const auto span = page ? page->rows[line].source : plain.rows[line];
-            if (placement_ && placement_->firstExtension && span.start >= *placement_->firstExtension) break;
             const auto height = body.top + pageUnit(static_cast<int>(line + 1) * paperLine) - y;
             if (!placement_) drawRectangleShade(dc, firstGridRow + line, body.left, y, height);
+            const auto tint = placement_ && placement_->layout.continued(firstGridRow + line) ?
+                std::optional<COLORREF>(wrapTint) : std::nullopt;
             drawProjectedRow(dc, view, span, body.left, y, height, selected,
-                !page && !plain.hyphens.empty() && plain.hyphens[line]);
+                !page && !plain.hyphens.empty() && plain.hyphens[line], tint);
         }
         const bool active = !placement_ && !rectangleActive() && !virtualCaret_ && (!page || page == &pages()[activePage_]);
         if (caretOn_ && active && GetFocus() == edit_ && !selection.length() && !hasSelection() && !textDrop_) {

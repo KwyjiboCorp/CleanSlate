@@ -43,13 +43,14 @@ inline constexpr UINT themeTimer = 7;
 inline constexpr UINT sectionClickTimer = 8;
 inline constexpr UINT statusTimer = 9;
 inline constexpr UINT textDragTimer = 10;
+inline constexpr UINT placementClipboardTimer = 11;
 inline constexpr int minimumZoom = 25;
 inline constexpr int maximumZoom = 200;
 
 double animationProgress(ULONGLONG started, double duration);
 
 enum class HeaderPart { none, menu, theme, pin, minimize, maximize, close, caption };
-enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSection, pasteSection, removeSection, liquifySection };
+enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSection, pasteSection, removeSection, liquifySection, cutPlaceSection };
 enum WindowCommand : UINT { restoreWindow = 5100, moveWindow, sizeWindow, minimizeWindow,
     maximizeWindow, closeWindow, pinWindow, toggleTheme, followTheme, toggleCleanMode };
 enum WrapCommand : UINT { wrapAdjust = 5300, wrapAlways, wrapNever, wrapToggle, toolsSubmenu };
@@ -183,20 +184,30 @@ private:
         int width{};
         int columns{};
     } plain_;
+    struct PlacementAnchor {
+        Offset source{};
+        std::ptrdiff_t column{}, outside{};
+        bool rowEnd{};
+    };
     struct Placement {
         TextGrid grid;
         GridOrigin position;
+        PlacementAnchor anchor;
         GridMode mode{GridMode::fill};
+        std::vector<Range> cut;
+        VisualGrid layout;
+        GridPreview preview;
+        bool paged{};
+        int columns{};
         std::vector<Range> placed;
-        std::optional<Offset> firstExtension;
         Projection view;
-        std::vector<Range> lines;
         PlainLayout plain;
         std::vector<Page> pages;
         Spread spread;
         std::optional<GridOrigin> grab;
     };
     std::optional<Placement> placement_;
+    ULONGLONG placementClipboardDeadline_{};
 
     struct Scrollbar {
         RECT track{};
@@ -474,6 +485,15 @@ private:
     bool writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles = true);
     void applyGridEdit(Snapshot snapshot, bool remapFolds = true);
     void startPlacement();
+    void tryPlacementClipboard();
+    void cancelPlacementClipboard();
+    void startCutPlacement(std::optional<Range> section = {});
+    std::vector<WrappedLine> placementRows();
+    PlacementAnchor placementAnchor(GridOrigin point) const;
+    GridOrigin placementOrigin(PlacementAnchor anchor) const;
+    void updatePlacementLayout(bool refresh = false);
+    void composePlacement();
+    int placementColumnLimit() const;
     void refreshPlacement();
     void movePlacement(GridOrigin position, bool reveal = false);
     GridOrigin placementHit(POINT point) const;
@@ -484,14 +504,13 @@ private:
     struct PlacementSlice {
         RECT bounds, solid;
         Offset gridRow{};
-        std::ptrdiff_t first{}, last{}, visualColumn{};
         LONG textLeft{};
     };
     std::vector<PlacementSlice> placementSlices() const;
     bool placementContains(POINT point) const;
     void drawPlacement(HDC dc) const;
     bool resolvePlacement();
-    void finishPlacement(bool apply);
+    bool finishPlacement(bool apply);
     void openWorkspaceMenu(POINT point);
     std::size_t pageAt(Offset offset) const;
     std::vector<Page> makePages(std::wstring_view text) const;
@@ -504,7 +523,8 @@ private:
     void drawRows(HDC dc, const RECT& body, std::size_t count, const Page* page);
     RECT caretBox() const;
     void drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,
-                          std::span<const Range> selected = {}, bool hyphen = false) const;
+                          std::span<const Range> selected = {}, bool hyphen = false,
+                          std::optional<COLORREF> selectionColor = {}) const;
     void repaintGutter();
     void drawHandles(HDC dc);
     void drawDrag(HDC dc, bool floating);

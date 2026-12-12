@@ -92,13 +92,15 @@ void Editor::layoutViewport() {
         canvasWidth_ = std::max(0, workspaceWidth_ - (verticalBar_ ? scale(scrollbarGutter) : 0));
         canvasHeight_ = std::max(canvasTop(), workspaceHeight_ - scale(statusHeight + (horizontalBar_ ? scrollbarGutter : 0)));
         if (settings_.paged) {
-            if (placement_) placement_->spread = arrangePages(placement_->pages, canvasWidth_);
-            else spread_ = arrangePages(pages(), canvasWidth_);
+            spread_ = arrangePages(pages(), canvasWidth_);
         } else if (settings_.wrap && plain_.columns != wrapColumns()) {
             virtualCaret_.reset();
             activeRow_.reset();
             updatePlainLayout();
-            if (placement_) placement_->plain = makePlainLayout(placement_->view.text, placement_->lines);
+        }
+        if (placement_) {
+            updatePlacementLayout();
+            if (settings_.paged) placement_->spread = arrangePages(placement_->pages, canvasWidth_);
         }
         const bool horizontal = scrollbar(true).limit > 0;
         const bool vertical = scrollbar(false).limit > 0;
@@ -693,6 +695,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             notification->hwndFrom == edit_ && notification->code == EN_SELCHANGE) captureSelection();
         return 0;
     case WM_LBUTTONDOWN: {
+        cancelPlacementClipboard();
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placementPress(point)) return 0;
         const auto wrap = wrapGrip();
@@ -1042,7 +1045,8 @@ void Editor::repaintHandles() {
 }
 
 void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,
-                              std::span<const Range> selected, bool hyphen) const {
+                              std::span<const Range> selected, bool hyphen,
+                              std::optional<COLORREF> selectionColor) const {
     const auto value = segment(view.text, row);
     RECT clip{};
     if (GetClipBox(dc, &clip) == NULLREGION || y >= clip.bottom || y + pitch <= clip.top || x >= clip.right) return;
@@ -1055,7 +1059,7 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
         const auto to = std::min(span->end, row.end) - row.start;
         const auto newline = span->end > row.end && row.end < view.text.size() && view.text[row.end] == L'\n'
             ? std::max(1, advance_ / 2) : 0;
-        fill(dc, {x + positions[from], y, x + positions[to] + newline, y + pitch}, palette().selection);
+        fill(dc, {x + positions[from], y, x + positions[to] + newline, y + pitch}, selectionColor.value_or(palette().selection));
     }
     if (hyphen) {
         const auto old = SetTextColor(dc, palette().muted);

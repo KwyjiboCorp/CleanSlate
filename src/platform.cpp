@@ -47,6 +47,7 @@ const std::array<Command, actionCount> commands{{
     {L"LiquifyAll", L"Liquify all paragraphs", {}, false},
     {L"BakeWrapping", L"Bake in wrapping", {}, false},
     {L"BakeAll", L"Bake in all wrapping", {}, false},
+    {L"CutPlace", L"Cut & Place", {control | alt, 'X'}, false},
 }};
 
 namespace {

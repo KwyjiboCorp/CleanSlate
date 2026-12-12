@@ -15,7 +15,7 @@ enum class Action {
     newFile, open, save, saveAs, print, pdf,
     undo, redo, cut, copy, paste, pasteInline, pastePlace, selectAll, erase, indent, outdent, properties,
     view, structure, moveUp, moveDown,
-    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, count
+    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, count
 };
 
 struct Chord {

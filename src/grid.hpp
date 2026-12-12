@@ -80,4 +80,32 @@ struct WrappedLine {
 
 std::vector<WrappedLine> wrapLines(std::wstring_view text, std::span<const Range> lines, Offset columns);
 
+struct VisualGrid {
+    // The source ranges keep the original soft breaks. The staging text uses
+    // a newline between every displayed row so placement never reflows itself.
+    std::vector<WrappedLine> source;
+    std::wstring text;
+    std::vector<Range> rows;
+    bool continued(Offset row) const;
+};
+
+struct LiftedGrid {
+    TextGrid grid;
+    GridOrigin origin;
+};
+
+struct GridPreview {
+    std::vector<Range> rows;
+    std::vector<bool> hyphens;
+    std::vector<bool> bakeAfter;
+    Offset keptRows{};
+    bool touchesWrap{};
+};
+
+VisualGrid stageVisualGrid(std::wstring_view text, std::vector<WrappedLine> rows, std::span<const Range> cut = {});
+LiftedGrid liftGrid(std::wstring_view text, std::span<const WrappedLine> rows, std::span<const Range> ranges);
+GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset previewRows);
+GridEdit commitVisualGrid(const VisualGrid& layout, const GridPreview& preview, const GridEdit& edit, bool bake);
+
+
 } // namespace slate
