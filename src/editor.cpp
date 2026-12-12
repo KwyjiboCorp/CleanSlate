@@ -11,6 +11,7 @@
 #include <cwchar>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace slate {
@@ -102,6 +103,10 @@ LRESULT CALLBACK Editor::surfaceProc(HWND hwnd, UINT message, WPARAM wParam, LPA
     }
     const auto editor = reinterpret_cast<Editor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!editor) return DefWindowProcW(hwnd, message, wParam, lParam);
+    if (message == WM_SETCURSOR && editor->busyCursor_) {
+        SetCursor(editor->busyCursor_);
+        return TRUE;
+    }
     if (message == WM_NCHITTEST && editor->resizeHit({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) != HTCLIENT) {
         return HTTRANSPARENT;
     }
@@ -173,6 +178,10 @@ void Editor::endResize() {
 }
 
 LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_SETCURSOR && busyCursor_) {
+        SetCursor(busyCursor_);
+        return TRUE;
+    }
     switch (message) {
     case WM_CREATE:
         try { initialize(); }
@@ -398,6 +407,16 @@ bool Editor::preTranslate(const MSG& message) {
     if (!down && !up) return false;
     if (busy()) return true;
     const auto key = static_cast<UINT>(message.wParam);
+    if (placementPrompt_ && (message.hwnd == edit_ || message.hwnd == window_)) return true;
+    if (key == placementKey_) {
+        if (down && (message.lParam & (1L << 30))) return true;
+        placementKey_ = 0;
+    }
+    if (!down && key == VK_RETURN && placementEnter_) {
+        placementEnter_ = false;
+        if (placement_) finishPlacement(true);
+        return true;
+    }
     if (resize_ && down && key == VK_ESCAPE) {
         const auto start = resize_->bounds;
         endResize();
@@ -434,8 +453,13 @@ bool Editor::preTranslate(const MSG& message) {
         if (key == VK_ESCAPE) return true;
     }
     if (placement_) {
-        if (key == VK_RETURN && mods == 0) { finishPlacement(true); return true; }
-        if (key == VK_ESCAPE) { finishPlacement(false); return true; }
+        if (key == VK_RETURN && mods == 0) { placementEnter_ = true; return true; }
+        if (key == VK_ESCAPE || key == VK_BACK || key == VK_DELETE || (mods == control && key == 'X')) {
+            placementKey_ = key;
+            if (key == VK_ESCAPE) finishPlacement(false);
+            else abandonDestination(key == 'X');
+            return true;
+        }
         if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN) {
             auto position = placement_->position;
             if (key == VK_LEFT) --position.column;
@@ -445,7 +469,7 @@ bool Editor::preTranslate(const MSG& message) {
             movePlacement(position, true);
             return true;
         }
-        if ((key == VK_BACK || key == VK_DELETE || key == VK_RETURN || key == VK_INSERT) && !resolvePlacement()) return true;
+        if ((key == VK_RETURN || key == VK_INSERT) && !resolvePlacement()) return true;
     }
     if (!rolled_ && (mods & alt) && !(mods & control && (GetKeyState(VK_RMENU) & 0x8000)) && rectangleKey(key, mods)) return true;
     if ((mods == alt && key == VK_F9) ||
@@ -474,6 +498,10 @@ bool Editor::preTranslate(const MSG& message) {
     }
     if ((mods == (control | alt)) && (key == 'V' || key == 'X') && (message.lParam & (1L << 30)) &&
         !(GetKeyState(VK_RMENU) & 0x8000)) return true;
+    if (message.hwnd == edit_ && mods == alt && (key == VK_DELETE || key == VK_BACK)) {
+        if (!(message.lParam & (1L << 30))) run(Action::eraseCells);
+        return true;
+    }
     if (shortcut(key)) return true;
     if ((key == VK_F10 && modifiers() == 0) || (key == VK_SPACE && modifiers() == alt)) {
         openMenu();
@@ -762,6 +790,10 @@ bool Editor::run(Action action) {
     if (busy()) return false;
     try {
         if (action != Action::pastePlace) cancelPlacementClipboard();
+        if (placement_ && (action == Action::cut || action == Action::erase)) {
+            abandonDestination(action == Action::cut);
+            return true;
+        }
         if (action != Action::view && !resolvePlacement()) return true;
         switch (action) {
         case Action::newFile: if (confirmClose()) reset(); break;
@@ -792,12 +824,16 @@ bool Editor::run(Action action) {
         case Action::pastePlace: startPlacement(); break;
         case Action::cutPlace: startCutPlacement(); break;
         case Action::erase: pageKey(VK_DELETE, 0); break;
+        case Action::eraseCells:
+            captureSelection();
+            eraseSelectionCells(mergeRanges(selectionRanges()));
+            break;
         case Action::indent: indent(true); break;
         case Action::outdent: indent(false); break;
-        case Action::liquify: transformText(false, false); break;
-        case Action::liquifyAll: transformText(false, true); break;
-        case Action::bakeWrapping: transformText(true, false); break;
-        case Action::bakeAll: transformText(true, true); break;
+        case Action::liquify: case Action::liquifyParagraphs: case Action::liquifyAll:
+        case Action::bakeWrapping: case Action::bakeAll: case Action::rewrapAll:
+            transformText(action);
+            break;
         case Action::properties:
             if (!path_.empty()) {
                 SHELLEXECUTEINFOW properties{};
@@ -883,6 +919,11 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         decimal(IDC_CHROME_DELAY, editor->settings_.chromeDelayMs / 1000.0);
         decimal(IDC_CHROME_FADE, editor->settings_.chromeFadeMs / 1000.0);
         decimal(IDC_CHROME_OPACITY, editor->settings_.chromeOpacityPercent / 100.0);
+        const auto& busy = editor->settings_.busyCursor;
+        SetDlgItemInt(dialog, IDC_BUSY_SIZE, busy.size, TRUE);
+        decimal(IDC_BUSY_PERIOD, busy.periodMs / 1000.0);
+        SetDlgItemInt(dialog, IDC_BUSY_X, busy.x, TRUE);
+        SetDlgItemInt(dialog, IDC_BUSY_Y, busy.y, TRUE);
         CheckDlgButton(dialog, IDC_HIDE_HEADER, editor->settings_.hideHeader ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_HIDE_STATUS, editor->settings_.hideStatus ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_CLEAN_MAXIMIZE, editor->settings_.cleanOnMaximize ? BST_CHECKED : BST_UNCHECKED);
@@ -966,6 +1007,23 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const auto opacity = decimal(IDC_CHROME_OPACITY, 0.1, 1.0, L"Enter an opacity from 0.1 to 1.0.");
         if (!opacity) return TRUE;
         changes.chromeOpacityPercent = static_cast<int>(std::lround(*opacity * 100.0));
+        for (const auto& [field, value, low, high] : {
+            std::tuple{IDC_BUSY_SIZE, &changes.busyCursor.size, 8, 48},
+            std::tuple{IDC_BUSY_X, &changes.busyCursor.x, -48, 72},
+            std::tuple{IDC_BUSY_Y, &changes.busyCursor.y, -48, 72}}) {
+            BOOL parsed = FALSE;
+            const auto number = static_cast<int>(GetDlgItemInt(dialog, field, &parsed, TRUE));
+            if (!parsed || number < low || number > high) {
+                const auto prompt = L"Enter a whole number from " + std::to_wstring(low) + L" to " + std::to_wstring(high) + L".";
+                MessageBoxW(dialog, prompt.c_str(), L"Busy pointer", MB_ICONWARNING | MB_OK);
+                SetFocus(GetDlgItem(dialog, field));
+                return TRUE;
+            }
+            *value = number;
+        }
+        const auto turn = decimal(IDC_BUSY_PERIOD, 0.25, 12.0, L"Enter a rotation period from 0.25 to 12 seconds.");
+        if (!turn) return TRUE;
+        changes.busyCursor.periodMs = static_cast<int>(std::lround(*turn * 1000.0));
         BOOL validPadding = FALSE;
         const auto padding = GetDlgItemInt(dialog, IDC_PAGE_PADDING, &validPadding, FALSE);
         if (!validPadding || padding < 4 || padding > 96) {

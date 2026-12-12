@@ -47,7 +47,10 @@ const std::array<Command, actionCount> commands{{
     {L"LiquifyAll", L"Liquify all paragraphs", {}, false},
     {L"BakeWrapping", L"Bake in wrapping", {}, false},
     {L"BakeAll", L"Bake in all wrapping", {}, false},
-    {L"CutPlace", L"Cut & Place", {control | alt, 'X'}, false},
+    {L"CutPlace", L"Place", {control | alt, 'X'}, false},
+    {L"EraseCells", L"Clear cells", {alt, VK_DELETE}, false},
+    {L"LiquifyParagraphs", L"Liquify paragraphs", {}, false},
+    {L"RewrapAll", L"Rewrap all paragraphs", {}, false},
 }};
 
 namespace {
@@ -257,7 +260,8 @@ Settings Settings::load(const std::filesystem::path& path) {
         else if (name == L"DefaultCleanMode") settings.defaultClean = value == L"On";
         else if (name == L"Zoom" || name == L"WrapColumns" || name == L"Margin" || name == L"PagePadding" || name == L"InterfaceFadeRadius" ||
                  name == L"ChromeHideDelayMs" || name == L"ChromeFadeMs" || name == L"ChromeOpacityPercent" ||
-                 name == L"WrapPadding" || name == L"WrapSnapOffset") {
+                 name == L"WrapPadding" || name == L"WrapSnapOffset" || name == L"BusyCursorSize" ||
+                 name == L"BusyCursorPeriodMs" || name == L"BusyCursorX" || name == L"BusyCursorY") {
             wchar_t* end{};
             const auto number = std::wcstol(value.c_str(), &end, 10);
             if (end != value.c_str() && *end == 0) {
@@ -265,6 +269,10 @@ Settings Settings::load(const std::filesystem::path& path) {
                 else if (name == L"WrapColumns") settings.wrapColumns = static_cast<int>(std::clamp(number, 0L, 100000L));
                 else if (name == L"WrapPadding") settings.wrapPadding = static_cast<int>(std::clamp(number, 0L, 96L));
                 else if (name == L"WrapSnapOffset") settings.wrapSnapOffset = static_cast<int>(std::clamp(number, 0L, 100000L));
+                else if (name == L"BusyCursorSize") settings.busyCursor.size = static_cast<int>(std::clamp(number, 8L, 48L));
+                else if (name == L"BusyCursorPeriodMs") settings.busyCursor.periodMs = static_cast<int>(std::clamp(number, 250L, 12000L));
+                else if (name == L"BusyCursorX") settings.busyCursor.x = static_cast<int>(std::clamp(number, -48L, 72L));
+                else if (name == L"BusyCursorY") settings.busyCursor.y = static_cast<int>(std::clamp(number, -48L, 72L));
                 else if (name == L"Margin") settings.margin = static_cast<int>(std::clamp(number, 0L, 333L));
                 else if (name == L"PagePadding") settings.pagePadding = static_cast<int>(std::clamp(number, 4L, 96L));
                 else if (name == L"InterfaceFadeRadius")
@@ -321,6 +329,13 @@ bool Settings::save(const std::filesystem::path& path) const {
         if (!selectionCounts[i]) changes += std::wstring(selectionKeys[i]) + L"=Off\r\n";
     }
     const Settings defaults;
+    const auto busyValue = [&](const wchar_t* name, int current, int fallback) {
+        if (current != fallback) changes += std::wstring(name) + L"=" + std::to_wstring(current) + L"\r\n";
+    };
+    busyValue(L"BusyCursorSize", busyCursor.size, defaults.busyCursor.size);
+    busyValue(L"BusyCursorPeriodMs", busyCursor.periodMs, defaults.busyCursor.periodMs);
+    busyValue(L"BusyCursorX", busyCursor.x, defaults.busyCursor.x);
+    busyValue(L"BusyCursorY", busyCursor.y, defaults.busyCursor.y);
     for (std::size_t i = 0; i < keys.size(); ++i) {
         if (keys[i] != defaults.keys[i]) changes += std::wstring(commands[i].name) + L"=" + chordName(keys[i]) + L"\r\n";
     }

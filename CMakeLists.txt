@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CleanSlate VERSION 0.5.4 LANGUAGES CXX)
+project(CleanSlate VERSION 0.5.5 LANGUAGES CXX)
 
 include(CTest)
 

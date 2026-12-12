@@ -136,7 +136,7 @@ GridCopy copyGrid(std::wstring_view text, std::span<const Range> lines, std::spa
     }
     struct Part { Offset line, column; std::wstring_view text; };
     std::vector<Part> parts;
-    auto first = gridPoint(text, lines, ranges.front().start).line;
+    const auto first = gridPoint(text, lines, ranges.front().start).line;
     auto last = first;
     Offset left = std::numeric_limits<Offset>::max();
     Offset right = 0;
@@ -153,7 +153,9 @@ GridCopy copyGrid(std::wstring_view text, std::span<const Range> lines, std::spa
                 const auto part = segment(text, span);
                 parts.push_back({line, column, part});
                 left = std::min(left, column);
-                right = std::max(right, gridPoint(text, lines, span.end).column);
+                auto endColumn = column;
+                for (Offset n = 0; n < part.size(); n = nextGlyph(part, n)) endColumn = nextColumn(part[n], endColumn);
+                right = std::max(right, endColumn);
             }
         }
     }
@@ -207,6 +209,20 @@ TextGrid textGrid(std::wstring_view text) {
         addCells(grid.rows.emplace_back(), line, 0, 0);
     }
     return grid;
+}
+
+std::wstring gridClipboardText(const TextGrid& grid) {
+    std::wstring text;
+    for (Offset line = 0; line < grid.rows.size(); ++line) {
+        if (line) text += L'\n';
+        Offset column = 0;
+        for (const auto& cell : grid.rows[line]) {
+            text.append(cell.column - column, L' ');
+            text.append(cell.glyph);
+            column = cell.column + 1;
+        }
+    }
+    return text;
 }
 
 GridEdit placeGrid(std::wstring_view text, std::span<const Range> lines, const TextGrid& grid,
@@ -414,28 +430,52 @@ bool VisualGrid::continued(Offset row) const {
     return row > 0 && row < source.size() && source[row - 1].source.end == source[row].source.start;
 }
 
+namespace {
+void appendBlankedCells(std::wstring& output, std::wstring_view text, Range row, std::span<const Range>& selection,
+                        std::vector<Range>* blanked = nullptr) {
+    while (!selection.empty() && selection.front().end <= row.start) selection = selection.subspan(1);
+    auto cursor = row.start;
+    while (!selection.empty() && selection.front().start < row.end) {
+        const auto range = selection.front();
+        const auto start = std::max(cursor, range.start);
+        output.append(segment(text, {cursor, start}));
+        const auto stop = std::min(row.end, range.end);
+        for (cursor = start; cursor < stop;) {
+            const auto next = nextGlyph(text, cursor);
+            const auto unit = text[cursor];
+            if (unit != L'\n' && cuttableGlyph(unit)) {
+                if (blanked) {
+                    const auto destination = output.size();
+                    if (!blanked->empty() && blanked->back().end == destination) ++blanked->back().end;
+                    else blanked->push_back({destination, destination + 1});
+                }
+                output += L'\u00a0';
+            } else output.append(segment(text, {cursor, next}));
+            cursor = next;
+        }
+        if (range.end <= row.end) selection = selection.subspan(1);
+        else break;
+    }
+    output.append(segment(text, {cursor, row.end}));
+}
+} // namespace
+
+GridEdit blankGridCells(std::wstring_view text, std::span<const Range> cut) {
+    GridEdit edit;
+    edit.snapshot.text.reserve(text.size());
+    appendBlankedCells(edit.snapshot.text, text, {0, text.size()}, cut, &edit.placed);
+    if (!edit.placed.empty()) edit.snapshot.selection = edit.placed.front();
+    return edit;
+}
+
 VisualGrid stageVisualGrid(std::wstring_view text, std::vector<WrappedLine> rows, std::span<const Range> cut) {
     VisualGrid layout{std::move(rows), {}, {}};
     layout.text.reserve(text.size());
     layout.rows.reserve(layout.source.size());
-    auto selection = cut.begin();
     for (const auto& visual : layout.source) {
-        const auto row = visual.source;
         if (!layout.rows.empty()) layout.text += L'\n';
         const auto start = layout.text.size();
-        while (selection != cut.end() && selection->end <= row.start) ++selection;
-        if (selection == cut.end() || selection->start >= row.end) layout.text.append(segment(text, row));
-        else {
-            for (auto pos = row.start; pos < row.end;) {
-                const auto end = nextGlyph(text, pos);
-                while (selection != cut.end() && selection->end <= pos) ++selection;
-                const auto unit = text[pos];
-                if (selection != cut.end() && selection->start < end && cuttableGlyph(unit))
-                    layout.text += L'\u00a0';
-                else layout.text.append(segment(text, {pos, end}));
-                pos = end;
-            }
-        }
+        appendBlankedCells(layout.text, text, visual.source, cut);
         layout.rows.push_back({start, layout.text.size()});
     }
     return layout;
@@ -478,24 +518,45 @@ LiftedGrid liftGrid(std::wstring_view text, std::span<const WrappedLine> rows, s
     return lift;
 }
 
-GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset previewRows) {
+GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset previewRows, const GridWrap& reflow) {
     auto& text = edit.snapshot.text;
     GridPreview preview;
     preview.rows = logicalRows(text);
     preview.keptRows = preview.rows.size();
     preview.bakeAfter.resize(layout.rows.size());
+    preview.hyphens.resize(layout.source.size());
+    for (Offset i = 0; i < layout.source.size(); ++i) {
+        if (!layout.source[i].hyphen) continue;
+        const auto original = segment(layout.text, layout.rows[i]);
+        const auto current = segment(text, preview.rows[i]);
+        preview.hyphens[i] = gridColumns(current) <= gridColumns(original);
+    }
     auto placement = edit.placed.begin();
     for (Offset head = 0; head < layout.rows.size();) {
         auto after = head + 1;
         while (layout.continued(after)) ++after;
-        for (auto row = head + 1; row < after; ++row) {
-            const auto target = preview.rows[row];
-            while (placement != edit.placed.end() && placement->end <= target.start) ++placement;
-            if (placement != edit.placed.end() && placement->start < target.end) {
-                std::fill(preview.bakeAfter.begin() + head, preview.bakeAfter.begin() + after - 1, true);
-                preview.touchesWrap = true;
-                break;
-            }
+        const auto target = preview.rows[head];
+        while (placement != edit.placed.end() && placement->end <= target.start) ++placement;
+        const bool changedHead = placement != edit.placed.end() && placement->start < target.end;
+        auto continuation = placement;
+        while (continuation != edit.placed.end() && continuation->end <= target.end) ++continuation;
+        bool bake = after > head + 1 && continuation != edit.placed.end() &&
+            continuation->start < preview.rows[after - 1].end;
+
+        // A first-row edit can also move the following rows, for example by
+        // overwriting the space where the paragraph originally wrapped.
+        if (!bake && changedHead && after > head + 1 && reflow) {
+            std::wstring joined;
+            for (auto row = head; row < after; ++row) joined.append(segment(text, preview.rows[row]));
+            const auto actual = reflow(joined);
+            bake = actual.size() != after - head;
+            for (Offset row = 0; !bake && row < actual.size(); ++row)
+                bake = actual[row].source.length() != preview.rows[head + row].length() ||
+                    actual[row].hyphen != preview.hyphens[head + row];
+        }
+        if (bake) {
+            std::fill(preview.bakeAfter.begin() + head, preview.bakeAfter.begin() + after - 1, true);
+            preview.touchesWrap = true;
         }
         head = after;
     }
@@ -505,12 +566,6 @@ GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset preview
         preview.rows.push_back({text.size(), text.size()});
     }
     preview.hyphens.resize(preview.rows.size());
-    for (Offset i = 0; i < layout.source.size(); ++i) {
-        if (!layout.source[i].hyphen) continue;
-        const auto original = segment(layout.text, layout.rows[i]);
-        const auto current = segment(text, preview.rows[i]);
-        preview.hyphens[i] = gridColumns(current) <= gridColumns(original);
-    }
     return preview;
 }
 

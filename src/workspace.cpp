@@ -165,7 +165,8 @@ Offset Editor::inputToDisplay(Offset offset) const {
 }
 
 void Editor::captureSelection() {
-    if (synchronizing_ || editing_ || composing_ || extendedSelection_ || drag_) return;
+    if (synchronizing_ || editing_ || composing_ || extendedSelection_ || drag_ || placement_ ||
+        retainedSelection_ || !selectedRanges_.empty()) return;
     const auto range = editSelection();
     const auto old = document_.selection();
     // An unchanged native selection may represent a caret inside a folded range.
@@ -718,14 +719,15 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             clearMultipleSelection();
             beginDrag(*handle, point);
         } else if ((GetKeyState(VK_MENU) & 0x8000) || !selectParagraphOnThirdClick(point)) {
-            if ((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) || !beginTextDrag(point)) clickPage(point);
+            if ((wParam & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000) ||
+                (GetKeyState(VK_MENU) & 0x8000) || !beginTextDrag(point)) clickPage(point, wParam);
         }
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placementPress(point)) return 0;
-        if (GetKeyState(VK_MENU) & 0x8000) { clickPage(point); return 0; }
+        if (GetKeyState(VK_MENU) & 0x8000) { clickPage(point, wParam); return 0; }
         if (const auto i = handleAt(point)) {
             if (drag_) finishDrag(false);
             const auto key = handleKey(*i);
@@ -745,7 +747,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 while (start && word(text[start - 1])) --start;
                 while (end < text.size() && word(text[end])) ++end;
                 if (start == end && end < text.size()) end = nextGlyph(text, end);
-                if (GetKeyState(VK_CONTROL) & 0x8000) {
+                if ((wParam & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000)) {
                     if (!retainedSelection_) retainSelectionForClick();
                     setMultipleSelection({start, end});
                     retainedSelection_.reset();
@@ -778,11 +780,8 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         repaintHandles();
         return 0;
     case WM_LBUTTONUP:
-        if (placement_ && placement_->grab) {
-            placementDrag({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
-            placement_->grab.reset();
-            ReleaseCapture();
-        } else if (wrapGrab_) {
+        if (placementRelease({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) return 0;
+        if (wrapGrab_) {
             moveWrapGrip({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             wrapGrab_ = false;
             ReleaseCapture();
@@ -830,7 +829,10 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
-        if (placement_) placement_->grab.reset();
+        if (placement_) {
+            placement_->grab.reset();
+            placement_->outsidePress = false;
+        }
         if (wrapGrab_) {
             wrapGrab_ = false;
             saveSettings();

@@ -211,17 +211,17 @@ void Editor::resetCaretBlink() {
     repaintGutter();
 }
 
-void Editor::clickPage(POINT point) {
+void Editor::clickPage(POINT point, WPARAM buttons) {
     const auto target = textUnder(point);
     if (!target) return;
+    const bool multiple = (buttons & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000);
     if (GetKeyState(VK_MENU) & 0x8000) {
-        beginRectangle(gridHit(point), (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+        beginRectangle(gridHit(point), multiple);
         rectangleGrab_ = true;
         setRectangle(*rectangleAnchor_);
     } else {
         const auto [offset, row] = offsetAt(point, *target);
-        const bool multiple = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool shiftDown = (buttons & MK_SHIFT) || (GetKeyState(VK_SHIFT) & 0x8000);
         const auto old = document_.selection();
         const auto anchor = shiftDown ? (selectionBackward_ ? old.end : old.start) : offset;
         mouseSelection_ = anchor;

@@ -393,23 +393,35 @@ void Editor::drawVirtualRectangle(HDC dc) const {
 GridCopy Editor::copySelection(std::span<const Range> ranges, bool includeRectangles) const {
     const auto& text = document_.text();
     const auto& lines = document_.lines();
-    if (!includeRectangles) return copyGrid(text, lines, ranges);
-    if (retainedRectangleBreaks_.empty() && rectangleBase_.empty()) {
+    const bool unfolded = projection_.folds.empty();
+    if (includeRectangles && unfolded && retainedRectangleBreaks_.empty() && rectangleBase_.empty()) {
         if (const auto box = selectedBox()) return copyGrid(text, rectangleRows_, ranges, box);
     }
-    return copyGridWithBreaks(text, lines, ranges, rectangleBreaks());
+    const auto merged = mergeRanges({ranges.begin(), ranges.end()});
+    auto copy = copyGridWithBreaks(text, lines, merged, includeRectangles ? rectangleBreaks() : std::vector<Offset>{});
+    if (unfolded && (settings_.paged || settings_.wrap) && !merged.empty()) {
+        std::vector<Range> rows;
+        rows.reserve(gridRowCount());
+        for (Offset n = 0; n < gridRowCount(); ++n) rows.push_back(gridRow(n).text);
+        copy.grid = copyGrid(text, rows, merged).grid;
+    }
+    return copy;
 }
 
 bool Editor::writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles) {
-    const auto selected = copySelection(ranges, includeRectangles);
+    return writeGridClipboard(copySelection(ranges, includeRectangles));
+}
+
+bool Editor::writeGridClipboard(const GridCopy& selected, bool requireGrid) {
     if (selected.text.empty() && selected.grid.empty()) return false;
     const auto plain = lineEndings(selected.text, Newline::crlf);
     const auto data = encodeGrid(selected.grid);
+    if (requireGrid && data.empty()) return false;
     const Clipboard clipboard(window_);
     if (!clipboard.open || !EmptyClipboard()) return false;
     if (!putClipboard(CF_UNICODETEXT, plain.c_str(), (plain.size() + 1) * sizeof(wchar_t))) return false;
-    if (!data.empty()) putClipboard(gridFormat(), data.data(), data.size() * sizeof(data.front()));
-    return true;
+    if (!data.empty() && putClipboard(gridFormat(), data.data(), data.size() * sizeof(data.front()))) return true;
+    return !requireGrid;
 }
 
 void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds) {
@@ -471,78 +483,111 @@ void Editor::indent(bool increase) {
     applyGridEdit({std::move(change.text), caret});
 }
 
-void Editor::transformText(bool bake, bool whole, std::optional<Range> section) {
+bool Editor::selectionContainsParagraphBreak() const {
+    const auto& boundaries = document_.structure().boundaries;
+    for (const auto range : selectionRanges()) {
+        const auto first = std::lower_bound(boundaries.begin(), boundaries.end(), range.start,
+            [](const Boundary& boundary, Offset start) { return boundary.span.start < start; });
+        if (first != boundaries.end() && first->span.end <= range.end) return true;
+    }
+    return false;
+}
+
+void Editor::transformText(Action action, std::optional<Range> section) {
     captureSelection();
-    const auto& text = document_.text();
-    const auto ranges = section ? std::vector{*section} :
-        whole ? (bake ? std::vector{Range{0, text.size()}} : document_.structure().paragraphs) :
-        mergeRanges(selectionRanges());
+    const auto& original = document_.text();
+    const auto& structure = document_.structure();
+    const auto selected = mergeRanges(selectionRanges());
+    auto active = section ? *section : document_.selection();
+    auto selections = section ? std::vector<Range>{} : mergeRanges(selectedRanges_);
     struct Edit {
         Range range;
         std::wstring replacement;
         Offset resultStart{};
     };
     std::vector<Edit> edits;
-    if (bake) {
-        std::size_t next = 0;
+    const auto apply = [&](std::wstring_view input) {
+        std::wstring result;
+        result.reserve(input.size());
+        Offset cursor = 0;
+        for (auto& edit : edits) {
+            result.append(segment(input, {cursor, edit.range.start}));
+            edit.resultStart = result.size();
+            result.append(edit.replacement);
+            cursor = edit.range.end;
+        }
+        result.append(input.substr(cursor));
+        const auto map = [&](Offset source) {
+            const auto next = std::upper_bound(edits.begin(), edits.end(), source,
+                [](Offset offset, const Edit& edit) { return offset < edit.range.start; });
+            if (next == edits.begin()) return source;
+            const auto& edit = *std::prev(next);
+            if (source < edit.range.end)
+                return edit.resultStart + std::min(source - edit.range.start, edit.replacement.size());
+            return edit.resultStart + edit.replacement.size() + source - edit.range.end;
+        };
+        active = {map(active.start), map(active.end)};
+        for (auto& range : selections) range = {map(range.start), map(range.end)};
+        edits.clear();
+        return result;
+    };
+
+    std::optional<std::wstring> transformed;
+    if (action == Action::liquify || action == Action::liquifyParagraphs ||
+        action == Action::liquifyAll || action == Action::rewrapAll) {
+        const bool paragraphs = action != Action::liquify;
+        const auto& ranges = paragraphs ? structure.paragraphs : section ? std::vector{*section} : selected;
+        auto selection = selected.begin();
+        for (const auto range : ranges) {
+            if (action == Action::liquifyParagraphs) {
+                while (selection != selected.end() && selection->end <= range.start) ++selection;
+                if (selection == selected.end() || selection->start >= range.end) continue;
+            }
+            const auto line = segment(original, range);
+            auto flattened = inlinePaste(line);
+            if (paragraphs) {
+                if (flattened.empty()) continue;
+                const auto indent = structure.sectionOrder({range.start, 1}) - 1;
+                flattened.insert(0, std::min(indent, line.size()), L'\t');
+            }
+            if (flattened != line) edits.push_back({range, std::move(flattened)});
+        }
+        if (!edits.empty()) transformed = apply(original);
+    }
+
+    if (action == Action::bakeWrapping || action == Action::bakeAll || action == Action::rewrapAll) {
+        const std::wstring_view input = transformed ? std::wstring_view(*transformed) : original;
+        const auto ranges = action == Action::bakeWrapping ? selected : std::vector{Range{0, input.size()}};
+        auto selection = ranges.begin();
         std::optional<WrappedLine> previous;
-        const auto row = [&](WrappedLine current) {
-            if (previous && previous->source.end == current.source.start && previous->source.length()) {
-                const auto at = current.source.start;
-                while (next < ranges.size() && ranges[next].end <= at) ++next;
-                if (next < ranges.size() && ranges[next].start < at)
+        const auto add = [&](WrappedLine row) {
+            if (previous && previous->source.end == row.source.start && previous->source.length()) {
+                const auto at = row.source.start;
+                while (selection != ranges.end() && selection->end <= at) ++selection;
+                if (selection != ranges.end() && selection->start < at)
                     edits.push_back({{at, at}, previous->hyphen ? L"-\n" : L"\n"});
             }
-            previous = current;
+            previous = row;
         };
         if (settings_.paged) {
-            for (const auto& page : printedPages())
-                for (const auto& line : page.rows) row({line.source});
+            const auto consume = [&](const std::vector<Page>& pages) {
+                for (const auto& page : pages)
+                    for (const auto& line : page.rows) add({line.source});
+            };
+            if (transformed) consume(makePages(input));
+            else consume(printedPages());
         } else {
             const auto columns = settings_.wrap ? wrapColumns() : storedWrapColumns();
-            for (const auto& line : wrapLines(text, document_.lines(), columns)) row(line);
+            const auto lines = transformed ? logicalRows(input) : document_.lines();
+            for (const auto& line : wrapLines(input, lines, columns)) add(line);
         }
-    } else {
-        for (auto range : ranges) {
-            const auto original = segment(text, range);
-            auto flattened = inlinePaste(original);
-            if (whole) {
-                if (flattened.empty()) continue;
-                // Keep the tabs that contribute to the paragraph and collection order.
-                const auto indent = document_.structure().sectionOrder({range.start, 1}) - 1;
-                flattened.insert(0, std::min(indent, original.size()), L'\t');
-            }
-            if (flattened != original) edits.push_back({range, std::move(flattened)});
-        }
+        if (!edits.empty()) transformed = apply(input);
     }
-    if (edits.empty()) return;
 
-    std::wstring result;
-    result.reserve(text.size());
-    Offset cursor = 0;
-    for (auto& edit : edits) {
-        result.append(segment(text, {cursor, edit.range.start}));
-        edit.resultStart = result.size();
-        result.append(edit.replacement);
-        cursor = edit.range.end;
-    }
-    result.append(std::wstring_view(text).substr(cursor));
-    const auto map = [&](Offset source) {
-        const auto next = std::upper_bound(edits.begin(), edits.end(), source,
-            [](Offset offset, const Edit& edit) { return offset < edit.range.start; });
-        if (next == edits.begin()) return source;
-        const auto& edit = *std::prev(next);
-        if (source < edit.range.end)
-            return edit.resultStart + std::min(source - edit.range.start, edit.replacement.size());
-        return edit.resultStart + edit.replacement.size() + source - edit.range.end;
-    };
-    const auto old = section ? *section : document_.selection();
-    const Range active{map(old.start), map(old.end)};
-    auto selections = mergeRanges(selectedRanges_);
-    for (auto& range : selections) range = {map(range.start), map(range.end)};
+    if (!transformed || *transformed == original) return;
     clearMultipleSelection();
-    if (!section) selectedRanges_ = std::move(selections);
-    applyGridEdit({std::move(result), active});
+    selectedRanges_ = std::move(selections);
+    applyGridEdit({std::move(*transformed), active});
 }
 
 const Editor::PlainLayout& Editor::visiblePlain() const { return placement_ ? placement_->plain : plain_; }
@@ -611,7 +656,7 @@ void Editor::tryPlacementClipboard() {
             static_cast<std::ptrdiff_t>(point.column) - static_cast<std::ptrdiff_t>(gridColumns(line.substr(0, at))),
             0, at == row.length() && at != 0};
     }
-    placement_.emplace();
+    beginPlacement();
     placement_->anchor = anchor;
     placement_->grid = std::move(grid);
     refreshPlacement();
@@ -627,7 +672,7 @@ void Editor::startCutPlacement(std::optional<Range> section) {
     auto rows = placementRows();
     auto lifted = liftGrid(document_.text(), rows, ranges);
     if (lifted.grid.empty()) return;
-    placement_.emplace();
+    beginPlacement();
     auto& place = *placement_;
     place.grid = std::move(lifted.grid);
     place.cut = std::move(ranges);
@@ -640,6 +685,60 @@ void Editor::startCutPlacement(std::optional<Range> section) {
     refreshPlacement();
     movePlacement(place.position, true);
     SetFocus(edit_);
+}
+
+void Editor::beginPlacement() {
+    releasePlacementInput();
+    const auto selection = document_.selection();
+    const auto caret = selectionBackward_ ? selection.start : selection.end;
+    const auto screen = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(caret, activePage_);
+    placement_.emplace();
+    auto& place = *placement_;
+    place.sourceCaret = screen;
+    place.sourceScroll = viewportScroll_;
+    place.sourcePage = activePage_;
+    place.sourceRow = activeRow_;
+    place.sourceVirtual = virtualCaret_;
+    place.sourcePaged = settings_.paged;
+    place.sourceColumns = plain_.columns;
+    place.sourceZoom = settings_.zoom;
+}
+
+void Editor::releasePlacementInput() {
+    placementEnter_ = false;
+    if (placement_) {
+        placement_->grab.reset();
+        placement_->outsidePress = false;
+    }
+    mouseSelection_.reset();
+    retainedSelection_.reset();
+    paragraphDoubleClick_.reset();
+    finishRectangle();
+    KillTimer(window_, selectionTimer);
+    if (GetCapture() == workspace_) ReleaseCapture();
+}
+
+void Editor::refreshWorkspaceCursor() {
+    POINT pointer{};
+    if (GetCursorPos(&pointer) && WindowFromPoint(pointer) == workspace_)
+        SendMessageW(workspace_, WM_SETCURSOR, reinterpret_cast<WPARAM>(workspace_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+}
+
+void Editor::eraseSelectionCells(std::vector<Range> ranges) {
+    if (ranges.empty()) return;
+    auto edit = blankGridCells(document_.text(), ranges);
+    if (edit.placed.empty()) return;
+    clearMultipleSelection();
+    if (edit.placed.size() > 1) selectedRanges_ = std::move(edit.placed);
+    applyGridEdit(std::move(edit.snapshot));
+}
+
+void Editor::abandonDestination(bool copy) {
+    if (!placement_ || placementPrompt_) return;
+    if (copy && !writeGridClipboard({gridClipboardText(placement_->grid), placement_->grid}, true)) return;
+    auto cut = std::move(placement_->cut);
+    finishPlacement(false);
+    if (!cut.empty()) eraseSelectionCells(std::move(cut));
 }
 
 Editor::PlacementAnchor Editor::placementAnchor(GridOrigin point) const {
@@ -691,7 +790,17 @@ void Editor::composePlacement() {
     auto edit = placeGrid(place.layout.text, place.layout.rows, place.grid, place.position, place.mode,
         limit ? std::optional<Offset>(limit) : std::nullopt);
     const auto through = place.position.line + static_cast<std::ptrdiff_t>(place.grid.rows.size());
-    place.preview = previewGrid(place.layout, edit, static_cast<Offset>(std::max<std::ptrdiff_t>(0, through)));
+    GridWrap reflow;
+    if (limit) {
+        reflow = [&](std::wstring_view text) {
+            if (!settings_.paged) return wrapLines(text, logicalRows(text), limit);
+            std::vector<WrappedLine> rows;
+            for (const auto& page : makePages(text))
+                for (const auto& row : page.rows) rows.push_back({row.source});
+            return rows;
+        };
+    }
+    place.preview = previewGrid(place.layout, edit, static_cast<Offset>(std::max<std::ptrdiff_t>(0, through)), reflow);
     place.view.text = std::move(edit.snapshot.text);
     place.placed = std::move(edit.placed);
     if (settings_.paged) {
@@ -784,15 +893,32 @@ GridOrigin Editor::placementHit(POINT point) const {
 
 bool Editor::placementPress(POINT point) {
     if (!placement_) return false;
-    if (!placementContains(point)) return !finishPlacement(true);
-    const auto hit = placementHit(point);
-    const auto origin = placement_->position;
-    placement_->grab = GridOrigin{hit.line - origin.line, hit.column - origin.column};
+    if (placementPrompt_) return true;
+    if (!placementContains(point)) placement_->outsidePress = true;
+    else {
+        const auto hit = placementHit(point);
+        const auto origin = placement_->position;
+        placement_->grab = GridOrigin{hit.line - origin.line, hit.column - origin.column};
+        placement_->grabPointer = point;
+    }
     SetCapture(workspace_);
     return true;
 }
 
+bool Editor::placementRelease(POINT point) {
+    if (!placement_) return false;
+    if (placementPrompt_) return true;
+    const bool apply = placement_->outsidePress && !placementContains(point);
+    if (placement_->grab) placementDrag(point);
+    releasePlacementInput();
+    if (apply) finishPlacement(true);
+    return true;
+}
+
 void Editor::placementDrag(POINT point) {
+    auto& previous = placement_->grabPointer;
+    if (point.x == previous.x && point.y == previous.y) return;
+    previous = point;
     const auto target = placementHit(point);
     const auto grab = *placement_->grab;
     movePlacement({target.line - grab.line, target.column - grab.column});
@@ -938,20 +1064,27 @@ void Editor::drawPlacement(HDC dc) const {
 }
 
 bool Editor::finishPlacement(bool apply) {
+    if (placementPrompt_) return false;
     if (!placement_) return true;
+    releasePlacementInput();
     bool bake = false;
     if (apply && placement_->preview.touchesWrap) {
-        const auto answer = MessageBoxW(window_, L"Some target lines wrap dynamically. Bake-in the wrapping to preserve layout?",
-            L"Paste & Place", MB_YESNOCANCEL | MB_ICONQUESTION);
+        placementPrompt_ = true;
+        const auto answer = MessageBoxW(window_,
+            L"Some target lines wrap dynamically. Bake wrapping to preserve the preview?\n\n"
+            L"Choose No to apply the placement and let the text reflow.",
+            L"Place", MB_YESNOCANCEL | MB_ICONQUESTION);
+        placementPrompt_ = false;
         if (answer != IDYES && answer != IDNO) {
             SetFocus(edit_);
+            refreshWorkspaceCursor();
+            repaintGutter();
             return false;
         }
         bake = answer == IDYES;
     }
     auto place = std::move(*placement_);
     placement_.reset();
-    if (GetCapture() == workspace_) ReleaseCapture();
     if (apply && (!place.placed.empty() || !place.cut.empty())) {
         auto edit = commitVisualGrid(place.layout, place.preview,
             {{std::move(place.view.text), document_.selection()}, std::move(place.placed), {}}, bake);
@@ -959,21 +1092,52 @@ bool Editor::finishPlacement(bool apply) {
         if (edit.placed.empty()) {
             const auto caret = std::min(place.cut.front().start, edit.snapshot.text.size());
             edit.snapshot.selection = {caret, caret};
-        } else if (edit.placed.size() > 1) {
-            selectedRanges_ = std::move(edit.placed);
+        } else {
+            auto ranges = mergeRanges(std::move(edit.placed));
+            edit.snapshot.selection = ranges.front();
+            if (ranges.size() > 1) selectedRanges_ = std::move(ranges);
         }
         applyGridEdit(std::move(edit.snapshot));
+    } else {
+        virtualCaret_.reset();
+        layoutViewport();
+        const bool sameLayout = place.sourcePaged == settings_.paged && place.sourceZoom == settings_.zoom &&
+            (settings_.paged || place.sourceColumns == plain_.columns);
+        if (sameLayout) {
+            virtualCaret_ = place.sourceVirtual;
+            synchronize(false, place.sourcePage, place.sourceRow);
+            layoutViewport();
+            scrollTo(place.sourceScroll);
+        } else {
+            synchronize(false);
+            layoutViewport();
+            const auto selection = document_.selection();
+            const auto caret = caretAt(selectionBackward_ ? selection.start : selection.end, activePage_);
+            scrollTo({viewportScroll_.x + caret.x - place.sourceCaret.x,
+                viewportScroll_.y + caret.y - place.sourceCaret.y});
+        }
     }
     layoutViewport();
     repaintGutter();
     SetFocus(edit_);
+    refreshWorkspaceCursor();
     return true;
 }
 
 bool Editor::resolvePlacement() {
+    if (placementPrompt_) return false;
     if (!placement_) return true;
-    const auto answer = MessageBoxW(window_, L"Apply changes?", L"Paste & Place", MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (answer != IDYES && answer != IDNO) return false;
+    if (placement_->preview.touchesWrap) return finishPlacement(true);
+    releasePlacementInput();
+    placementPrompt_ = true;
+    const auto answer = MessageBoxW(window_, L"Apply the pending placement?", L"Place",
+        MB_YESNOCANCEL | MB_ICONQUESTION);
+    placementPrompt_ = false;
+    if (answer != IDYES && answer != IDNO) {
+        SetFocus(edit_);
+        refreshWorkspaceCursor();
+        return false;
+    }
     return finishPlacement(answer == IDYES);
 }
 } // namespace slate

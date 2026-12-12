@@ -46,6 +46,7 @@ GridCopy copyMixedGrid(std::wstring_view text, std::span<const Range> lines, std
 GridCopy copyGridWithBreaks(std::wstring_view text, std::span<const Range> lines, std::span<const Range> ranges,
                            std::vector<Offset> breaks);
 TextGrid textGrid(std::wstring_view text);
+std::wstring gridClipboardText(const TextGrid& grid);
 enum class GridMode { fill, overlap, obscure };
 
 struct GridOrigin {
@@ -89,6 +90,8 @@ struct VisualGrid {
     bool continued(Offset row) const;
 };
 
+GridEdit blankGridCells(std::wstring_view text, std::span<const Range> cut);
+
 struct LiftedGrid {
     TextGrid grid;
     GridOrigin origin;
@@ -104,7 +107,8 @@ struct GridPreview {
 
 VisualGrid stageVisualGrid(std::wstring_view text, std::vector<WrappedLine> rows, std::span<const Range> cut = {});
 LiftedGrid liftGrid(std::wstring_view text, std::span<const WrappedLine> rows, std::span<const Range> ranges);
-GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset previewRows);
+using GridWrap = std::function<std::vector<WrappedLine>(std::wstring_view)>;
+GridPreview previewGrid(const VisualGrid& layout, GridEdit& edit, Offset previewRows, const GridWrap& reflow = {});
 GridEdit commitVisualGrid(const VisualGrid& layout, const GridPreview& preview, const GridEdit& edit, bool bake);
 
 

@@ -15,23 +15,61 @@ namespace {
 
 class CursorAdornment {
 public:
-    CursorAdornment(HWND owner, int size, int fontHeight, int offset)
-        : owner_(owner), size_(size), offset_(offset) {
-        overlay_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            L"STATIC", nullptr, WS_POPUP, 0, 0, size, size, owner, nullptr, nullptr, nullptr);
+    CursorAdornment(HWND owner, HCURSOR& active, BusyCursorSettings settings)
+        : owner_(owner), active_(active), period_(settings.periodMs), arrow_(LoadCursorW(nullptr, IDC_ARROW)) {
+        ICONINFO arrowInfo{};
+        if (!GetIconInfo(arrow_, &arrowInfo)) return;
+        BITMAP bitmap{};
+        const bool color = arrowInfo.hbmColor != nullptr;
+        const auto described = GetObjectW(color ? arrowInfo.hbmColor : arrowInfo.hbmMask, sizeof(bitmap), &bitmap);
+        if (arrowInfo.hbmColor) DeleteObject(arrowInfo.hbmColor);
+        if (arrowInfo.hbmMask) DeleteObject(arrowInfo.hbmMask);
+        if (!described) return;
+
+        const auto arrowWidth = static_cast<int>(bitmap.bmWidth);
+        const auto arrowHeight = static_cast<int>(bitmap.bmHeight / (color ? 1 : 2));
+        const auto arrowX = -static_cast<int>(arrowInfo.xHotspot);
+        const auto arrowY = -static_cast<int>(arrowInfo.yHotspot);
+        const auto symbolSize = settings.size * 3 / 2 + 4;
+        const auto left = std::min(settings.x, arrowX);
+        const auto top = std::min(settings.y, arrowY);
+        width_ = std::max(settings.x + symbolSize, arrowX + arrowWidth) - left;
+        height_ = std::max(settings.y + symbolSize, arrowY + arrowHeight) - top;
+        hotspot_ = {-left, -top};
+        symbol_ = {settings.x - left, settings.y - top,
+            settings.x - left + symbolSize, settings.y - top + symbolSize};
+
         dc_ = CreateCompatibleDC(nullptr);
-        if (!overlay_ || !dc_) return;
+        if (!dc_) return;
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(info.bmiHeader);
-        info.bmiHeader.biWidth = size;
-        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biWidth = width_;
+        info.bmiHeader.biHeight = -height_;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         void* bits = nullptr;
         bitmap_ = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap_) return;
         pixels_ = static_cast<std::uint32_t*>(bits);
-        if (bitmap_) previousBitmap_ = SelectObject(dc_, bitmap_);
-        font_ = CreateFontW(-fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        previousBitmap_ = SelectObject(dc_, bitmap_);
+
+        // Recover the base cursor's alpha even for a legacy monochrome mask.
+        std::fill_n(pixels_, width_ * height_, 0u);
+        DrawIconEx(dc_, arrowX - left, arrowY - top, arrow_, arrowWidth, arrowHeight, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        base_.assign(pixels_, pixels_ + width_ * height_);
+        std::fill_n(pixels_, width_ * height_, 0x00ffffffu);
+        DrawIconEx(dc_, arrowX - left, arrowY - top, arrow_, arrowWidth, arrowHeight, 0, nullptr, DI_NORMAL);
+        GdiFlush();
+        for (std::size_t n = 0; n < base_.size(); ++n) {
+            const auto background = static_cast<int>(pixels_[n] & 0xffu) - static_cast<int>(base_[n] & 0xffu);
+            const auto alpha = static_cast<std::uint32_t>(255 - std::clamp(background, 0, 255));
+            base_[n] = (base_[n] & 0x00ffffffu) | (alpha << 24);
+        }
+
+        const std::vector<std::uint8_t> transparent((width_ + 15) / 16 * 2 * height_);
+        mask_ = CreateBitmap(width_, height_, 1, 1, transparent.data());
+        font_ = CreateFontW(-settings.size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
         if (font_) previousFont_ = SelectObject(dc_, font_);
         SetGraphicsMode(dc_, GM_ADVANCED);
@@ -40,52 +78,60 @@ public:
     }
 
     ~CursorAdornment() {
-        if (overlay_) DestroyWindow(overlay_);
+        if (active_) {
+            if (GetCursor() == active_) SetCursor(arrow_);
+            DestroyCursor(std::exchange(active_, nullptr));
+        }
         if (previousFont_) SelectObject(dc_, previousFont_);
         if (previousBitmap_) SelectObject(dc_, previousBitmap_);
         if (font_) DeleteObject(font_);
+        if (mask_) DeleteObject(mask_);
         if (bitmap_) DeleteObject(bitmap_);
         if (dc_) DeleteDC(dc_);
     }
 
     void update(bool dark) {
-        if (!pixels_ || !overlay_) return;
+        if (!mask_ || !pixels_) return;
         POINT point{};
         if (!GetCursorPos(&point)) return;
         const auto under = WindowFromPoint(point);
-        if (under != owner_ && under != overlay_ && !IsChild(owner_, under)) {
-            if (IsWindowVisible(overlay_)) ShowWindow(overlay_, SW_HIDE);
-            return;
-        }
+        if (under != owner_ && !IsChild(owner_, under)) return;
         const auto now = GetTickCount64();
         if (now - lastFrame_ < 25) return;
         lastFrame_ = now;
         GdiFlush();
-        std::fill_n(pixels_, size_ * size_, 0u);
-        const auto angle = 2 * std::numbers::pi * ((now - start_) % 900) / 900.0;
+        std::fill_n(pixels_, width_ * height_, 0u);
+        const auto angle = 2 * std::numbers::pi * ((now - start_) % period_) / period_;
         const auto sine = static_cast<FLOAT>(std::sin(angle));
         const auto cosine = static_cast<FLOAT>(std::cos(angle));
-        const auto center = size_ / 2.0f;
+        const auto x = (symbol_.left + symbol_.right) / 2.0f;
+        const auto y = (symbol_.top + symbol_.bottom) / 2.0f;
         const XFORM rotate{cosine, sine, -sine, cosine,
-            center * (1 - cosine + sine), center * (1 - cosine - sine)};
+            x * (1 - cosine) + y * sine, y * (1 - cosine) - x * sine};
         const int saved = SaveDC(dc_);
         SetWorldTransform(dc_, &rotate);
-        RECT bounds{0, 0, size_, size_};
+        auto bounds = symbol_;
         DrawTextW(dc_, L"\u263b", 1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOCLIP);
         RestoreDC(dc_, saved);
         GdiFlush();
-        for (auto pixel = pixels_; pixel < pixels_ + size_ * size_; ++pixel) {
-            const auto alpha = *pixel & 0xffu;
-            *pixel = (alpha << 24) | (dark ? alpha * 0x010101u : 0u);
+        for (std::size_t n = 0; n < base_.size(); ++n) {
+            const auto ink = pixels_[n] & 0xffu;
+            const auto base = base_[n];
+            const auto blend = [&](unsigned shift) {
+                const auto channel = (base >> shift) & 0xffu;
+                return (channel * (255 - ink) + 127) / 255 + (shift == 24 || dark ? ink : 0);
+            };
+            pixels_[n] = (blend(24) << 24) | (blend(16) << 16) | (blend(8) << 8) | blend(0);
         }
-        SIZE size{size_, size_};
-        POINT origin{};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        point.x += offset_;
-        point.y += offset_;
-        if (UpdateLayeredWindow(overlay_, nullptr, &point, &size, dc_, &origin, 0, &blend, ULW_ALPHA) &&
-            !IsWindowVisible(overlay_)) {
-            SetWindowPos(overlay_, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ICONINFO info{FALSE, static_cast<DWORD>(hotspot_.x), static_cast<DWORD>(hotspot_.y), mask_, bitmap_};
+        SelectObject(dc_, previousBitmap_);
+        const auto next = CreateIconIndirect(&info);
+        SelectObject(dc_, bitmap_);
+        if (next) {
+            const auto previous = std::exchange(active_, next);
+            // The desktop compositor positions the cursor. Only its artwork is animated here.
+            SetCursor(next);
+            if (previous) DestroyCursor(previous);
         }
     }
 
@@ -93,13 +139,19 @@ public:
     CursorAdornment& operator=(const CursorAdornment&) = delete;
 
 private:
-    HWND owner_, overlay_{};
-    int size_, offset_;
+    HWND owner_;
+    HCURSOR& active_;
+    int period_;
+    HCURSOR arrow_{};
+    int width_{}, height_{};
+    POINT hotspot_{};
+    RECT symbol_{};
     HDC dc_{};
-    HBITMAP bitmap_{};
+    HBITMAP bitmap_{}, mask_{};
     HFONT font_{};
     HGDIOBJ previousBitmap_{}, previousFont_{};
     std::uint32_t* pixels_{};
+    std::vector<std::uint32_t> base_;
     ULONGLONG start_{GetTickCount64()}, lastFrame_{};
 };
 
@@ -126,29 +178,41 @@ void Editor::runTask(std::wstring label, const std::function<void(const Progress
     positionChrome();
     InvalidateRect(status_, nullptr, FALSE);
     UpdateWindow(status_);
-    CursorAdornment busyCursor(window_, scale(23), scale(15), scale(12));
-    busyCursor.update(dark_);
     std::optional<int> quit;
-    while (WaitForSingleObject(event, 0) == WAIT_TIMEOUT) {
-        if (MsgWaitForMultipleObjectsEx(1, &event, 30, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) break;
-        MSG message{};
-        // Give the worker and progress display a turn even during heavy mouse input.
-        for (int n = 0; n < 128 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++n) {
-            if (message.message == WM_QUIT) {
-                quit = static_cast<int>(message.wParam);
-                continue;
+    {
+        auto sprite = settings_.busyCursor;
+        sprite.size = scale(sprite.size);
+        sprite.x = scale(sprite.x);
+        sprite.y = scale(sprite.y);
+        CursorAdornment busyCursor(window_, busyCursor_, sprite);
+        busyCursor.update(dark_);
+        auto progressPainted = GetTickCount64();
+        while (WaitForSingleObject(event, 0) == WAIT_TIMEOUT) {
+            if (MsgWaitForMultipleObjectsEx(1, &event, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) break;
+            MSG message{};
+            // Give the worker and progress display a turn even during heavy mouse input.
+            for (int n = 0; n < 128 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++n) {
+                if (message.message == WM_QUIT) {
+                    quit = static_cast<int>(message.wParam);
+                    continue;
+                }
+                if (!preTranslate(message)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
-            if (!preTranslate(message)) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+            busyCursor.update(dark_);
+            const auto now = GetTickCount64();
+            if (now - progressPainted >= 30) {
+                InvalidateRect(status_, nullptr, FALSE);
+                UpdateWindow(status_);
+                progressPainted = now;
             }
         }
-        busyCursor.update(dark_);
-        InvalidateRect(status_, nullptr, FALSE);
-        UpdateWindow(status_);
     }
     worker.join();
     taskLabel_.clear();
+    refreshWorkspaceCursor();
     positionChrome();
     InvalidateRect(status_, nullptr, FALSE);
     if (quit) PostQuitMessage(*quit);

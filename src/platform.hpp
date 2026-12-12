@@ -15,7 +15,7 @@ enum class Action {
     newFile, open, save, saveAs, print, pdf,
     undo, redo, cut, copy, paste, pasteInline, pastePlace, selectAll, erase, indent, outdent, properties,
     view, structure, moveUp, moveDown,
-    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, count
+    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, eraseCells, liquifyParagraphs, rewrapAll, count
 };
 
 struct Chord {
@@ -48,6 +48,13 @@ inline constexpr int defaultFadeRadius = 160;
 inline constexpr int minFadeRadius = 12;
 inline constexpr int maxFadeRadius = 240;
 
+struct BusyCursorSettings {
+    int size{19};
+    int periodMs{1500};
+    int x{12};
+    int y{12};
+};
+
 struct Settings {
     bool dark{};
     bool systemTheme{};
@@ -71,6 +78,7 @@ struct Settings {
     int chromeDelayMs{600};
     int chromeFadeMs{310};
     int chromeOpacityPercent{80};
+    BusyCursorSettings busyCursor;
     std::array<bool, selectionCount> selectionCounts{true, true, true, true, true};
     std::array<Chord, actionCount> keys{};
     Settings();

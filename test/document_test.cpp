@@ -369,6 +369,38 @@ void visualGridPlacement() {
         L"a\u00a0cd e\u00a0\u00a0h ijkl\nother\n123456789\n b\n fg", "Alt-cut moves below EOF without committing preview-only rows");
 }
 
+void gridClipboardAndStableWraps() {
+    constexpr std::wstring_view text = L"abcd efgh ijkl\nother";
+    const auto wrap = [](std::wstring_view input) { return wrapLines(input, logicalRows(input), 6); };
+    const auto wrapped = wrap(text);
+    std::vector<Range> rows;
+    for (const auto& visual : wrapped) rows.push_back(visual.source);
+    constexpr Range chosen[]{{2, 5}, {5, 6}, {11, 12}};
+    const auto copy = copyGrid(text, rows, chosen);
+    require(copy.grid.width == 5 && copy.grid.rows.size() == 3 &&
+        copy.grid.rows[0].size() == 3 && copy.grid.rows[0].back().column == 4 &&
+        copy.grid.rows[1].front().column == 0 && copy.grid.rows[2].front().column == 1,
+        "Grid clipboard keeps disjoint columns and counts cells at an exclusive soft-wrap seam");
+    require(gridClipboardText(copy.grid) == L"  cd \ne\n j", "Exported grids retain their positions in plain text");
+
+    const auto staged = stageVisualGrid(text, wrapped);
+    auto edit = placeGrid(staged.text, staged.rows, textGrid(L"XY"), {0, 4}, GridMode::overlap, 6);
+    const auto preview = previewGrid(staged, edit, 0, wrap);
+    require(preview.touchesWrap, "Editing a wrap-producing space on the first row offers to preserve the layout");
+    const auto baked = commitVisualGrid(staged, preview, edit, true);
+    require(baked.snapshot.text == L"abcdXY\nefgh \nijkl\nother" &&
+        baked.snapshot.selection == Range{4, 6}, "Baking preserves the preview's rows and selected payload");
+    const auto dynamic = commitVisualGrid(staged, preview, edit, false);
+    require(dynamic.snapshot.text == L"abcdXYefgh ijkl\nother",
+        "Keeping soft wraps preserves the written text and permits normal reflow");
+
+    constexpr Range deleteRanges[]{{0, 2}, {3, 5}, {6, 8}};
+    const auto blanked = blankGridCells(L"ab c\n \td", deleteRanges);
+    require(blanked.snapshot.text == L"\u00a0\u00a0 \u00a0\n \t\u00a0" &&
+        blanked.placed == std::vector<Range>{{0, 2}, {3, 4}, {7, 8}},
+        "Clearing grid cells leaves separators, indentation and gaps intact");
+}
+
 void pasteCompositingAndHandles() {
     const TextGrid sparse{3, {{{0, L"A"}, {2, L"C"}}, {}, {{1, L"X"}}, {}}};
     const auto fill = compose(L"12345\nxy zq\nuvwxy", sparse, {0, 1}, GridMode::fill);
@@ -468,6 +500,7 @@ int main() {
         selectionGridAndWrapping();
         pasteCompositingAndHandles();
         visualGridPlacement();
+        gridClipboardAndStableWraps();
         inlineClipboardAndMultiMove();
         std::cout << "Passed structure, move, pagination and edit-history checks.\n";
     } catch (const std::exception& error) {

@@ -548,7 +548,7 @@ void Editor::openMenu() {
     add(Action::view);
     add(Action::structure);
     const auto tools = createMenu(brush);
-    for (const auto action : {Action::liquifyAll, Action::bakeAll}) {
+    for (const auto action : {Action::liquifyAll, Action::bakeAll, Action::rewrapAll}) {
         addMenuItem(tools, menuBase + static_cast<UINT>(action), commands[index(action)].label,
             !document_.text().empty());
     }
@@ -588,12 +588,14 @@ void Editor::openWorkspaceMenu(POINT point) {
     add(Action::pasteInline, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::pastePlace, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::erase, hasSelection());
+    add(Action::eraseCells, hasSelection());
     add(Action::selectAll);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::indent);
     add(Action::outdent);
     if (hasSelection()) {
         add(Action::liquify);
+        if (selectionContainsParagraphBreak()) add(Action::liquifyParagraphs);
         add(Action::bakeWrapping);
     }
     if (!settings_.paged) addMenuItem(menu, wrapToggle, L"Enable line wrapping", true, settings_.wrap);
@@ -646,7 +648,7 @@ void Editor::applyWrapCommand(UINT command) {
 }
 
 void Editor::openPlacementMenu(POINT point) {
-    if (!placement_ || popup_ != Popup::none) return;
+    if (!placement_ || placementPrompt_ || popup_ != Popup::none) return;
     const auto brush = CreateSolidBrush(palette().chrome);
     const auto menu = createMenu(brush);
     const auto mode = placement_->mode;

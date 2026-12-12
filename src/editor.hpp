@@ -205,8 +205,18 @@ private:
         std::vector<Page> pages;
         Spread spread;
         std::optional<GridOrigin> grab;
+        bool outsidePress{};
+        POINT grabPointer{}, sourceScroll{}, sourceCaret{};
+        std::optional<std::size_t> sourceRow;
+        std::optional<GridPoint> sourceVirtual;
+        std::size_t sourcePage{};
+        int sourceColumns{}, sourceZoom{};
+        bool sourcePaged{};
     };
     std::optional<Placement> placement_;
+    bool placementPrompt_{}, placementEnter_{};
+    UINT placementKey_{};
+    HCURSOR busyCursor_{};
     ULONGLONG placementClipboardDeadline_{};
 
     struct Scrollbar {
@@ -444,7 +454,8 @@ private:
     bool wrapSnapped() const;
     void openWrapMenu(POINT point);
     void applyWrapCommand(UINT command);
-    void transformText(bool bake, bool whole, std::optional<Range> section = {});
+    void transformText(Action action, std::optional<Range> section = {});
+    bool selectionContainsParagraphBreak() const;
     void moveWrapGrip(POINT point);
     PlainLayout makePlainLayout(std::wstring_view text, std::span<const Range> lines) const;
     const PlainLayout& visiblePlain() const;
@@ -482,12 +493,18 @@ private:
     void indent(bool increase);
     void replaceSelected(std::wstring_view text);
     GridCopy copySelection(std::span<const Range> ranges, bool includeRectangles = true) const;
+    bool writeGridClipboard(const GridCopy& copy, bool requireGrid = false);
     bool writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles = true);
     void applyGridEdit(Snapshot snapshot, bool remapFolds = true);
     void startPlacement();
     void tryPlacementClipboard();
     void cancelPlacementClipboard();
     void startCutPlacement(std::optional<Range> section = {});
+    void beginPlacement();
+    void releasePlacementInput();
+    void refreshWorkspaceCursor();
+    void abandonDestination(bool copy);
+    void eraseSelectionCells(std::vector<Range> ranges);
     std::vector<WrappedLine> placementRows();
     PlacementAnchor placementAnchor(GridOrigin point) const;
     GridOrigin placementOrigin(PlacementAnchor anchor) const;
@@ -500,6 +517,7 @@ private:
     POINT placementScreen(GridOrigin point) const;
     void openPlacementMenu(POINT point);
     bool placementPress(POINT point);
+    bool placementRelease(POINT point);
     void placementDrag(POINT point);
     struct PlacementSlice {
         RECT bounds, solid;
@@ -593,7 +611,7 @@ private:
     void replace(Range span, std::wstring_view text, bool consecutive = false, std::optional<std::size_t> preferredPage = std::nullopt);
     Range overtypeSpan(Range span, std::wstring_view inserted) const;
     bool pageKey(UINT key, unsigned modifiers);
-    void clickPage(POINT point);
+    void clickPage(POINT point, WPARAM buttons = 0);
 
     RECT gutter(std::size_t page, bool higher) const;
     std::optional<Handle> handleAt(POINT point, const std::vector<Handle>& handles) const;
