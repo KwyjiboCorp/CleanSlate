@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cwctype>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -51,6 +52,8 @@ const std::array<Command, actionCount> commands{{
     {L"EraseCells", L"Clear cells", {alt, VK_DELETE}, false},
     {L"LiquifyParagraphs", L"Liquify paragraphs", {}, false},
     {L"RewrapAll", L"Rewrap all paragraphs", {}, false},
+    {L"NewWindow", L"Open new window", {}, false},
+    {L"Revert", L"Revert to last save", {}, false},
 }};
 
 namespace {
@@ -213,7 +216,36 @@ bool matches(Chord chord, UINT key, unsigned modifiers) {
     return chord.key != 0 && chord.key == key && chord.modifiers == modifiers;
 }
 
+namespace {
+std::optional<StructureAnalysis> readAnalysisRules(std::wistream& data) {
+    StructureAnalysis parsed;
+    data >> parsed.uppercasePercent >> parsed.shortWords >> parsed.firstBonus >> parsed.orderSize >>
+        parsed.cap >> parsed.capEnabled;
+    for (std::size_t n = 0; n < structureFactorCount; ++n) data >> parsed.enabled[n] >> parsed.multipliers[n];
+    if (!data) return {};
+    parsed.uppercasePercent = std::min(parsed.uppercasePercent, 100u);
+    parsed.shortWords = std::clamp(parsed.shortWords, 1u, 1000u);
+    parsed.firstBonus = std::min(parsed.firstBonus, 1000u);
+    parsed.orderSize = std::clamp(parsed.orderSize, 1u, 1000u);
+    parsed.cap = std::clamp(parsed.cap, 1u, 1000u);
+    for (auto& factor : parsed.multipliers) factor = std::clamp(factor, 1u, 1000u);
+    return parsed;
+}
+
+void writeAnalysisRules(std::wostream& line, const StructureAnalysis& rules) {
+    line << rules.uppercasePercent << L' ' << rules.shortWords << L' ' << rules.firstBonus <<
+        L' ' << rules.orderSize << L' ' << rules.cap << L' ' << rules.capEnabled;
+    for (std::size_t n = 0; n < structureFactorCount; ++n)
+        line << L' ' << rules.enabled[n] << L' ' << rules.multipliers[n];
+}
+} // namespace
+
 Settings::Settings() {
+    StructureAnalysis blanks, headings;
+    blanks.enabled = {true, false, false, false, false};
+    headings.enabled = {true, false, true, true, true};
+    headings.multipliers[2] = 2;
+    analysisPresets = {{L"Balanced", {}}, {L"Blank lines", blanks}, {L"Headings", headings}};
     for (std::size_t i = 0; i < commands.size(); ++i) keys[i] = commands[i].shortcut;
 }
 
@@ -262,23 +294,30 @@ Settings Settings::load(const std::filesystem::path& path) {
         else if (name == L"SmartInlineMerger") settings.workflow.smartMerge = value != L"Off";
         else if (name == L"HiddenSectionInfo") settings.workflow.hiddenInfo = value == L"On";
         else if (name == L"EditedParagraphs") settings.workflow.changedParagraphs = value == L"On";
-        else if (name == L"AnalysisPreset") settings.analysisPreset = static_cast<unsigned>(std::clamp(std::wcstol(value.c_str(), nullptr, 10), 0L, 3L));
-        else if (name == L"StructureAnalysis" || name == L"CustomAnalysis") {
+        else if (name == L"DragCollapsePercent")
+            settings.workflow.dragCollapsePercent = static_cast<int>(std::clamp(std::wcstol(value.c_str(), nullptr, 10), 1L, 100L));
+        else if (name == L"AnalysisPreset") {
             std::wistringstream data(value);
-            auto& rules = name == L"StructureAnalysis" ? settings.analysis : settings.customAnalysis;
-            StructureAnalysis parsed;
-            if (data >> parsed.uppercasePercent >> parsed.shortWords >> parsed.firstBonus >> parsed.orderSize >>
-                parsed.cap >> parsed.capEnabled) {
-                for (std::size_t n = 0; n < structureFactorCount; ++n) data >> parsed.enabled[n] >> parsed.multipliers[n];
-                if (data) {
-                    parsed.uppercasePercent = std::min(parsed.uppercasePercent, 100u);
-                    parsed.shortWords = std::clamp(parsed.shortWords, 1u, 1000u);
-                    parsed.firstBonus = std::min(parsed.firstBonus, 1000u);
-                    parsed.orderSize = std::clamp(parsed.orderSize, 1u, 1000u);
-                    parsed.cap = std::clamp(parsed.cap, 1u, 1000u);
-                    for (auto& factor : parsed.multipliers) factor = std::clamp(factor, 1u, 1000u);
-                    rules = parsed;
-                }
+            if (!value.empty() && value.front() == L'"') data >> std::quoted(settings.analysisPreset);
+            else {
+                const auto legacy = std::wcstol(value.c_str(), nullptr, 10);
+                settings.analysisPreset = legacy >= 0 && legacy < 3 ?
+                    Settings{}.analysisPresets[legacy].name : L"";
+            }
+        }
+        else if (name == L"StructureAnalysis") {
+            std::wistringstream data(value);
+            if (const auto rules = readAnalysisRules(data)) settings.analysis = *rules;
+        }
+        else if (name == L"AnalysisPresetList" && value == L"Saved") settings.analysisPresets.clear();
+        else if (name == L"AnalysisPresetEntry") {
+            std::wistringstream data(value);
+            std::wstring presetName;
+            if (data >> std::quoted(presetName); !presetName.empty()) {
+                const auto duplicate = std::find_if(settings.analysisPresets.begin(), settings.analysisPresets.end(),
+                    [&](const AnalysisPreset& preset) { return preset.name == presetName; });
+                if (const auto rules = readAnalysisRules(data); rules && duplicate == settings.analysisPresets.end())
+                    settings.analysisPresets.push_back({std::move(presetName), *rules});
             }
         }
         else if (name == L"Zoom" || name == L"WrapColumns" || name == L"Margin" || name == L"PagePadding" || name == L"InterfaceFadeRadius" ||
@@ -359,19 +398,26 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (!workflow.smartMerge) changes += L"SmartInlineMerger=Off\r\n";
     if (workflow.hiddenInfo) changes += L"HiddenSectionInfo=On\r\n";
     if (workflow.changedParagraphs) changes += L"EditedParagraphs=On\r\n";
-    if (analysisPreset) changes += L"AnalysisPreset=" + std::to_wstring(analysisPreset) + L"\r\n";
-    const auto saveAnalysis = [&](const wchar_t* name, const StructureAnalysis& rules) {
-        if (rules == StructureAnalysis{}) return;
-        std::wostringstream line;
-        line << name << L'=' << rules.uppercasePercent << L' ' << rules.shortWords << L' ' << rules.firstBonus <<
-            L' ' << rules.orderSize << L' ' << rules.cap << L' ' << rules.capEnabled;
-        for (std::size_t n = 0; n < structureFactorCount; ++n)
-            line << L' ' << rules.enabled[n] << L' ' << rules.multipliers[n];
-        changes += line.str() + L"\r\n";
-    };
-    saveAnalysis(L"StructureAnalysis", analysis);
-    saveAnalysis(L"CustomAnalysis", customAnalysis);
     const Settings defaults;
+    if (workflow.dragCollapsePercent != defaults.workflow.dragCollapsePercent)
+        changes += L"DragCollapsePercent=" + std::to_wstring(workflow.dragCollapsePercent) + L"\r\n";
+    std::wostringstream analysisLines;
+    if (analysisPreset != defaults.analysisPreset)
+        analysisLines << L"AnalysisPreset=" << std::quoted(analysisPreset) << L"\r\n";
+    if (analysis != defaults.analysis) {
+        analysisLines << L"StructureAnalysis=";
+        writeAnalysisRules(analysisLines, analysis);
+        analysisLines << L"\r\n";
+    }
+    if (analysisPresets != defaults.analysisPresets) {
+        analysisLines << L"AnalysisPresetList=Saved\r\n";
+        for (const auto& preset : analysisPresets) {
+            analysisLines << L"AnalysisPresetEntry=" << std::quoted(preset.name) << L' ';
+            writeAnalysisRules(analysisLines, preset.rules);
+            analysisLines << L"\r\n";
+        }
+    }
+    changes += analysisLines.str();
     const auto busyValue = [&](const wchar_t* name, int current, int fallback) {
         if (current != fallback) changes += std::wstring(name) + L"=" + std::to_wstring(current) + L"\r\n";
     };

@@ -212,7 +212,9 @@ void Editor::finishTextDrag(POINT point, bool drop) {
     if (GetCapture() == workspace_) ReleaseCapture();
     if (!drop) return;
     if (!drag.moving) {
+        auto before = historyView();
         clickPage(point);
+        recordSelection(std::move(before));
         mouseSelection_.reset();
         KillTimer(window_, selectionTimer);
         if (GetCapture() == workspace_) ReleaseCapture();
@@ -225,6 +227,7 @@ void Editor::finishTextDrag(POINT point, bool drop) {
     auto text = drag.copy ? document_.text() : removeRanges(document_.text(), ranges);
     const auto at = drag.copy ? target->offset : offsetAfterRemoval(target->offset, ranges);
     text.insert(at, copied.text);
+    auto before = historyView();
     const bool linear = !rectangleAnchor_ && retainedRectangleBreaks_.empty() && ranges.size() == 1;
     if (linear && text != document_.text()) {
         const auto source = ranges.front();
@@ -238,7 +241,7 @@ void Editor::finishTextDrag(POINT point, bool drop) {
         }
     }
     clearMultipleSelection();
-    applyGridEdit({std::move(text), {at, at + copied.text.size()}}, !linear);
+    applyGridEdit({std::move(text), {at, at + copied.text.size()}}, !linear, std::move(before));
 }
 
 bool Editor::previewTextDrop(POINT point, std::span<const Range> source, bool copy) {

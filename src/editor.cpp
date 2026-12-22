@@ -582,6 +582,7 @@ void Editor::updateIndicators() {
 }
 
 void Editor::reset(std::wstring text, std::filesystem::path file, TextFormat format, std::vector<Page> printed) {
+    selectionGesture_.reset();
     clearMultipleSelection();
     document_.reset(std::move(text));
     if (!printed.empty()) {
@@ -741,6 +742,19 @@ void Editor::moveCurrent(int step, bool fromDialog) {
             piece = {{slots[first].start, slots[last].end}};
         }
     }
+    const auto coalesce = [](std::vector<ParagraphFragment> fragments, const std::vector<Range>& slots) {
+        std::vector<ParagraphFragment> joined;
+        for (auto part : fragments) {
+            const auto first = groupAt(slots, part.source.start);
+            if (!joined.empty() && first && !part.rectangle && !joined.back().rectangle &&
+                part.source.start == slots[first].start && joined.back().source.end == slots[first - 1].end) {
+                joined.back().source.end = part.source.end;
+                joined.back().endsInside = part.endsInside;
+            } else joined.push_back(part);
+        }
+        return joined;
+    };
+    pieces = coalesce(std::move(pieces), slots);
     const auto index = step < 0 ? pieces.size() - 1 : 0;
     auto from = index;
     auto through = index + 1;
@@ -748,18 +762,33 @@ void Editor::moveCurrent(int step, bool fromDialog) {
         while (from && pieces[from - 1].rectangle == pieces[index].rectangle) --from;
         while (through < pieces.size() && pieces[through].rectangle == pieces[index].rectangle) ++through;
     }
+    std::size_t first, last;
+    std::optional<std::size_t> neighbor;
+    bool join = false;
+    for (;;) {
+        first = groupAt(slots, pieces[from].source.start);
+        last = groupAt(slots, pieces[through - 1].source.end - 1);
+        neighbor = step < 0 && from ? std::optional{from - 1} :
+            step > 0 && through < pieces.size() ? std::optional{through} : std::nullopt;
+        const bool touching = neighbor && (step < 0 ?
+            groupAt(slots, pieces[*neighbor].source.end - 1) + 1 >= first :
+            groupAt(slots, pieces[*neighbor].source.start) <= last + 1);
+        if (!touching) break;
+        const auto& left = step < 0 ? pieces[*neighbor] : pieces[through - 1];
+        const auto& right = step < 0 ? pieces[from] : pieces[*neighbor];
+        join = settings_.workflow.combinePartial && !left.rectangle && !right.rectangle &&
+            left.endsInside && right.startsInside;
+        if (join) break;
+        const auto rectangle = pieces[*neighbor].rectangle;
+        if (step < 0) {
+            --from;
+            while (rectangle && from && pieces[from - 1].rectangle == rectangle) --from;
+        } else {
+            ++through;
+            while (rectangle && through < pieces.size() && pieces[through].rectangle == rectangle) ++through;
+        }
+    }
     const auto moving = std::span(pieces).subspan(from, through - from);
-    const auto first = groupAt(slots, moving.front().source.start);
-    const auto last = groupAt(slots, moving.back().source.end - 1);
-    const auto neighbor = step < 0 && from ? std::optional{from - 1} :
-        step > 0 && through < pieces.size() ? std::optional{through} : std::nullopt;
-    const bool touching = neighbor && (step < 0 ?
-        groupAt(slots, pieces[*neighbor].source.end - 1) + 1 >= first :
-        groupAt(slots, pieces[*neighbor].source.start) <= last + 1);
-    const bool join = touching && settings_.workflow.combinePartial && !pieces[index].rectangle &&
-        !pieces[*neighbor].rectangle && (step < 0 ? pieces[*neighbor].endsInside && moving.front().startsInside :
-            moving.back().endsInside && pieces[*neighbor].startsInside);
-    if (touching && !join) return;
     if (!join && ((step < 0 && !first) || (step > 0 && last + 1 >= slots.size()))) return;
     const auto target = join ? (step < 0 ? pieces[*neighbor].source.end : pieces[*neighbor].source.start) :
         step < 0 ? (level > 1 && first > 1 ? slots[first - 2].end : slots[first - 1].start) :
@@ -777,9 +806,8 @@ void Editor::moveCurrent(int step, bool fromDialog) {
         piece.source.start = move->map(source.start);
         piece.source.end = piece.source.start + source.length();
         if (join && n == *neighbor) {
-            const auto start = std::min(inserted.start, piece.source.start);
-            const auto end = step < 0 ? inserted.end : std::max(inserted.end, piece.source.end);
-            inserted = {start, end};
+            if (step < 0) inserted.start = std::min(inserted.start, piece.source.start);
+            else inserted.end = std::max(inserted.end, move->map(source.end - 1) + 1);
         } else retained.push_back(piece);
     }
     const bool startsInside = join && step < 0 ? pieces[*neighbor].startsInside : moving.front().startsInside;
@@ -788,10 +816,12 @@ void Editor::moveCurrent(int step, bool fromDialog) {
     std::sort(retained.begin(), retained.end(),
         [](const auto& a, const auto& b) { return a.source.start < b.source.start; });
     move->snapshot.selection = inserted;
+    commitMove(std::move(*move), moving);
     clearMultipleSelection();
-    commitMove(std::move(*move));
-    steppedFragments_ = std::move(retained);
-    if (steppedFragments_.size() > 1)
+    const auto& updated = document_.structure();
+    steppedFragments_ = coalesce(std::move(retained), level > 1 ? updated.groups(level) : updated.paragraphs);
+    if (steppedFragments_.size() == 1) document_.select(steppedFragments_.front().source);
+    else
         for (const auto& part : steppedFragments_) selectedRanges_.push_back(part.source);
     keyboardMoveLevel_ = level;
     selectionBackward_ = false;
@@ -799,7 +829,8 @@ void Editor::moveCurrent(int step, bool fromDialog) {
     updateTitle();
 }
 
-void Editor::commitMove(MovePreview move) {
+void Editor::commitMove(MovePreview move, std::span<const ParagraphFragment> pieces) {
+    document_.rememberView(historyView());
     const auto selection = document_.selection();
     if (move.map(selection.start) > move.map(selection.end)) selectionBackward_ = !selectionBackward_;
     for (auto& key : folded_) {
@@ -808,7 +839,7 @@ void Editor::commitMove(MovePreview move) {
     clearSectionCycle();
     auto movedPages = printRevision_ == document_.revision() && !move.repaginate ?
         movePages(printed_, move) : std::vector<Page>{};
-    document_.apply(std::move(move.snapshot));
+    document_.applyMove(std::move(move.snapshot), move, pieces);
     if (!movedPages.empty()) {
         printed_ = std::move(movedPages);
         printRevision_ = document_.revision();
@@ -858,6 +889,23 @@ bool Editor::run(Action action) {
         if (action != Action::view && !resolvePlacement()) return true;
         switch (action) {
         case Action::newFile: if (confirmClose()) reset(); break;
+        case Action::newWindow: {
+            const auto program = programPath();
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", program.c_str(), nullptr,
+                program.parent_path().c_str(), SW_SHOWNORMAL)) <= 32)
+                throw std::runtime_error("Could not open a new CleanSlate window.");
+            break;
+        }
+        case Action::revert:
+            if (!path_.empty() && document_.dirty() &&
+                MessageBoxW(window_, L"Revert this document to its last saved text?", L"CleanSlate",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                const auto offset = std::min(document_.selection().start, document_.savedText().size());
+                auto before = historyView();
+                clearMultipleSelection();
+                applyGridEdit({document_.savedText(), {offset, offset}}, true, std::move(before));
+            }
+            break;
         case Action::open:
             if (const auto selected = fileDialog(window_, false, {})) {
                 if (confirmClose()) openFile(*selected);
@@ -868,16 +916,11 @@ bool Editor::run(Action action) {
         case Action::print: print(false); break;
         case Action::pdf: print(true); break;
         case Action::undo:
-        case Action::redo:
-            if (action == Action::undo ? document_.undo() : document_.redo()) {
-                typing_ = false;
-                clearMultipleSelection();
-                folded_.clear();
-                clearSectionCycle();
-                synchronize();
-                updateTitle();
-            }
+        case Action::redo: {
+            auto view = historyView();
+            if (action == Action::undo ? document_.undo(&view) : document_.redo(&view)) restoreHistory(std::move(view));
             break;
+        }
         case Action::cut: copy(true); break;
         case Action::copy: copy(false); break;
         case Action::paste: paste(); break;
@@ -907,7 +950,12 @@ bool Editor::run(Action action) {
                 if (!ShellExecuteExW(&properties)) throw std::runtime_error("Could not open file properties.");
             }
             break;
-        case Action::selectAll: select({0, document_.text().size()}); break;
+        case Action::selectAll: {
+            auto before = historyView();
+            select({0, document_.text().size()}, false);
+            recordSelection(std::move(before));
+            break;
+        }
         case Action::view: switchView(); break;
         case Action::structure: {
             const auto answer = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_STRUCTURE), window_,
@@ -957,18 +1005,53 @@ bool Editor::run(Action action) {
 namespace {
 struct SettingsDraft {
     Editor* editor;
-    StructureAnalysis custom;
+    std::vector<AnalysisPreset> presets;
+    StructureAnalysis unsaved;
     bool filling{};
 };
 
-StructureAnalysis analysisPreset(unsigned index) {
-    StructureAnalysis result;
-    if (index == 1) result.enabled = {true, false, false, false, false};
-    if (index == 2) {
-        result.enabled = {true, false, true, true, true};
-        result.multipliers[2] = 2;
+INT_PTR CALLBACK presetNameProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        const auto name = reinterpret_cast<std::wstring*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(name));
+        SetDlgItemTextW(dialog, IDC_PRESET_NAME, name->c_str());
+        SendDlgItemMessageW(dialog, IDC_PRESET_NAME, EM_SETLIMITTEXT, 80, 0);
+        return TRUE;
     }
-    return result;
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wParam) == IDCANCEL) EndDialog(dialog, IDCANCEL);
+    else if (LOWORD(wParam) == IDOK) {
+        wchar_t value[81]{};
+        GetDlgItemTextW(dialog, IDC_PRESET_NAME, value, 81);
+        std::wstring name(value);
+        const auto first = name.find_first_not_of(L" \t");
+        if (first == std::wstring::npos) return TRUE;
+        name = name.substr(first, name.find_last_not_of(L" \t") - first + 1);
+        if (CompareStringOrdinal(name.c_str(), -1, L"(custom)", -1, TRUE) == CSTR_EQUAL) {
+            MessageBoxW(dialog, L"Choose a different name for the preset.", L"Preset name", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        *reinterpret_cast<std::wstring*>(GetWindowLongPtrW(dialog, DWLP_USER)) = std::move(name);
+        EndDialog(dialog, IDOK);
+    } else return FALSE;
+    return TRUE;
+}
+
+void updatePresetButtons(HWND dialog, const SettingsDraft& draft) {
+    const auto index = SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0);
+    const bool saved = index >= 0 && static_cast<std::size_t>(index) < draft.presets.size();
+    EnableWindow(GetDlgItem(dialog, IDC_RENAME_PRESET), saved);
+    EnableWindow(GetDlgItem(dialog, IDC_REMOVE_PRESET), saved);
+}
+
+void fillPresets(HWND dialog, const SettingsDraft& draft, std::size_t selected) {
+    const auto field = GetDlgItem(dialog, IDC_ANALYSIS_PRESET);
+    SendMessageW(field, CB_RESETCONTENT, 0, 0);
+    for (const auto& preset : draft.presets)
+        SendMessageW(field, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.name.c_str()));
+    SendMessageW(field, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(custom)"));
+    SendMessageW(field, CB_SETCURSEL, selected, 0);
+    updatePresetButtons(dialog, draft);
 }
 
 void showAnalysis(HWND page, const StructureAnalysis& rules) {
@@ -1007,15 +1090,16 @@ std::optional<StructureAnalysis> readAnalysis(HWND page, int& invalid) {
 
 void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& draft) {
     draft.filling = true;
-    const auto preset = GetDlgItem(dialog, IDC_ANALYSIS_PRESET);
-    for (const auto name : {L"Balanced", L"Blank lines", L"Headings", L"Custom"})
-        SendMessageW(preset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
-    SendMessageW(preset, CB_SETCURSEL, settings.analysisPreset, 0);
+    const auto chosen = std::find_if(draft.presets.begin(), draft.presets.end(), [&](const AnalysisPreset& preset) {
+        return preset.name == settings.analysisPreset && preset.rules == settings.analysis;
+    });
+    fillPresets(dialog, draft, static_cast<std::size_t>(chosen - draft.presets.begin()));
     showAnalysis(dialog, settings.analysis);
     CheckDlgButton(dialog, IDC_COMBINE_PARTIAL, settings.workflow.combinePartial ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_SMART_MERGE, settings.workflow.smartMerge ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_HIDDEN_INFO, settings.workflow.hiddenInfo ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemInt(dialog, IDC_DRAG_COLLAPSE, settings.workflow.dragCollapsePercent, FALSE);
     draft.filling = false;
 }
 
@@ -1023,8 +1107,8 @@ void displaySettingsPage(HWND dialog, bool document) {
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         const auto id = GetDlgCtrlID(child);
         if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL) continue;
-        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_EDITED_PARAGRAPHS) ||
-            (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST);
+        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_DRAG_COLLAPSE) ||
+            (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 16);
         ShowWindow(child, document == behavior ? SW_SHOWNA : SW_HIDE);
     }
 }
@@ -1033,7 +1117,8 @@ void displaySettingsPage(HWND dialog, bool document) {
 INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
         const auto editor = reinterpret_cast<Editor*>(lParam);
-        auto draft = std::make_unique<SettingsDraft>(SettingsDraft{editor, editor->settings_.customAnalysis});
+        auto draft = std::make_unique<SettingsDraft>(SettingsDraft{editor, editor->settings_.analysisPresets,
+            editor->settings_.analysis, true});
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(draft.get()));
         const auto tab = GetDlgItem(dialog, IDC_SETTINGS_TAB);
         TCITEMW item{};
@@ -1100,7 +1185,32 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             ScreenToClient(dialog, &point);
             SetWindowPos(child, nullptr, point.x, point.y + offset, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        auto addSpin = [&](int id, int field, int low, int high) {
+            const auto buddy = GetDlgItem(dialog, field);
+            const auto spin = CreateWindowExW(0, UPDOWN_CLASSW, nullptr, WS_CHILD | WS_VISIBLE |
+                UDS_ALIGNRIGHT | UDS_SETBUDDYINT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+                0, 0, 0, 0, dialog, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), editor->instance_, nullptr);
+            if (!spin) return;
+            const auto value = GetDlgItemInt(dialog, field, nullptr, TRUE);
+            SendMessageW(spin, UDM_SETBUDDY, reinterpret_cast<WPARAM>(buddy), 0);
+            SendMessageW(spin, UDM_SETRANGE32, low, high);
+            SendMessageW(spin, UDM_SETPOS32, 0, value);
+        };
+        auto generalSpin = IDC_GENERAL_SPIN_FIRST;
+        for (const auto& [field, low, high] : {std::tuple{IDC_WRAP_PADDING, 0, 96}, std::tuple{IDC_PAGE_PADDING, 4, 96},
+            std::tuple{IDC_FADE_RADIUS, minFadeRadius, maxFadeRadius}, std::tuple{IDC_BUSY_SIZE, 8, 48},
+            std::tuple{IDC_BUSY_X, -48, 72}, std::tuple{IDC_BUSY_Y, -48, 72}})
+            addSpin(generalSpin++, field, low, high);
         initializeBehavior(dialog, editor->settings_, *draft);
+        draft->filling = true;
+        auto documentSpin = IDC_DOC_SPIN_FIRST;
+        for (int field = IDC_MULTIPLIER_FIRST; field < IDC_UPPERCASE_PERCENT; ++field)
+            addSpin(documentSpin++, field, 1, 1000);
+        for (const auto& [field, low, high] : {std::tuple{IDC_UPPERCASE_PERCENT, 0, 100}, std::tuple{IDC_SHORT_WORDS, 1, 1000},
+            std::tuple{IDC_FIRST_BONUS, 0, 1000}, std::tuple{IDC_ORDER_SIZE, 1, 1000},
+            std::tuple{IDC_ORDER_CAP, 1, 1000}, std::tuple{IDC_DRAG_COLLAPSE, 1, 100}})
+            addSpin(documentSpin++, field, low, high);
+        draft->filling = false;
         displaySettingsPage(dialog, false);
         draft.release();
         return TRUE;
@@ -1120,16 +1230,51 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     if (message != WM_COMMAND) return FALSE;
     const auto id = LOWORD(wParam);
     if (!draft->filling && id == IDC_ANALYSIS_PRESET && HIWORD(wParam) == CBN_SELCHANGE) {
-        const auto index = static_cast<unsigned>(SendDlgItemMessageW(dialog, id, CB_GETCURSEL, 0, 0));
+        const auto index = static_cast<std::size_t>(SendDlgItemMessageW(dialog, id, CB_GETCURSEL, 0, 0));
         draft->filling = true;
-        showAnalysis(dialog, index == 3 ? draft->custom : analysisPreset(index));
+        showAnalysis(dialog, index < draft->presets.size() ? draft->presets[index].rules : draft->unsaved);
         draft->filling = false;
+        updatePresetButtons(dialog, *draft);
         return TRUE;
     }
-    if (!draft->filling && id >= IDC_FACTOR_FIRST && id <= IDC_CAP_ENABLED) {
+    if (!draft->filling && id >= IDC_FACTOR_FIRST && id <= IDC_CAP_ENABLED &&
+        (HIWORD(wParam) == BN_CLICKED || HIWORD(wParam) == EN_CHANGE)) {
         int invalid = 0;
-        if (const auto current = readAnalysis(dialog, invalid)) draft->custom = *current;
-        SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_SETCURSEL, 3, 0);
+        if (const auto current = readAnalysis(dialog, invalid)) draft->unsaved = *current;
+        SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_SETCURSEL, draft->presets.size(), 0);
+        updatePresetButtons(dialog, *draft);
+        return TRUE;
+    }
+    if (id >= IDC_ADD_PRESET && id <= IDC_REMOVE_PRESET && HIWORD(wParam) == BN_CLICKED) {
+        const auto selected = static_cast<std::size_t>(SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0));
+        const auto named = selected < draft->presets.size();
+        if (id != IDC_ADD_PRESET && !named) return TRUE;
+        if (id == IDC_REMOVE_PRESET) {
+            draft->unsaved = draft->presets[selected].rules;
+            draft->presets.erase(draft->presets.begin() + selected);
+            fillPresets(dialog, *draft, draft->presets.size());
+            return TRUE;
+        }
+        int invalid = 0;
+        const auto rules = readAnalysis(dialog, invalid);
+        if (!rules) {
+            MessageBoxW(dialog, L"Enter a whole number in range for the selected field.", L"Structure analysis", MB_OK | MB_ICONWARNING);
+            SetFocus(GetDlgItem(dialog, invalid));
+            return TRUE;
+        }
+        auto name = id == IDC_RENAME_PRESET ? draft->presets[selected].name : std::wstring{};
+        if (DialogBoxParamW(editor->instance_, MAKEINTRESOURCEW(IDD_PRESET_NAME), dialog, presetNameProc,
+            reinterpret_cast<LPARAM>(&name)) != IDOK) return TRUE;
+        for (std::size_t n = 0; n < draft->presets.size(); ++n) {
+            if (id == IDC_RENAME_PRESET && n == selected) continue;
+            if (CompareStringOrdinal(draft->presets[n].name.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                MessageBoxW(dialog, L"A preset already uses this name.", L"Preset name", MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+        }
+        if (id == IDC_ADD_PRESET) draft->presets.push_back({std::move(name), *rules});
+        else draft->presets[selected].name = std::move(name);
+        fillPresets(dialog, *draft, id == IDC_ADD_PRESET ? draft->presets.size() - 1 : selected);
         return TRUE;
     }
     switch (id) {
@@ -1248,12 +1393,22 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             return TRUE;
         }
         changes.analysis = *rules;
-        changes.analysisPreset = static_cast<unsigned>(SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0));
-        changes.customAnalysis = draft->custom;
+        const auto selected = static_cast<std::size_t>(SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0));
+        changes.analysisPresets = draft->presets;
+        changes.analysisPreset = selected < draft->presets.size() ? draft->presets[selected].name : L"";
+        BOOL validCollapse = FALSE;
+        const auto collapse = GetDlgItemInt(dialog, IDC_DRAG_COLLAPSE, &validCollapse, FALSE);
+        if (!validCollapse || collapse < 1 || collapse > 100) {
+            TabCtrl_SetCurSel(GetDlgItem(dialog, IDC_SETTINGS_TAB), 1);
+            displaySettingsPage(dialog, true);
+            MessageBoxW(dialog, L"Enter a percentage from 1 to 100.", L"Workflow", MB_OK | MB_ICONWARNING);
+            SetFocus(GetDlgItem(dialog, IDC_DRAG_COLLAPSE));
+            return TRUE;
+        }
         changes.workflow = {IsDlgButtonChecked(dialog, IDC_COMBINE_PARTIAL) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_SMART_MERGE) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_HIDDEN_INFO) == BST_CHECKED,
-            IsDlgButtonChecked(dialog, IDC_EDITED_PARAGRAPHS) == BST_CHECKED};
+            IsDlgButtonChecked(dialog, IDC_EDITED_PARAGRAPHS) == BST_CHECKED, static_cast<int>(collapse)};
         editor->settings_ = changes;
         EndDialog(dialog, IDOK);
         return TRUE;
@@ -1303,7 +1458,7 @@ INT_PTR CALLBACK Editor::structureProc(HWND dialog, UINT message, WPARAM wParam,
 } // namespace slate
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_UPDOWN_CLASS};
     InitCommonControlsEx(&controls);
     const auto richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!richEdit) {

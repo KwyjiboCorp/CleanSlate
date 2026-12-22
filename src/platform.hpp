@@ -15,7 +15,7 @@ enum class Action {
     newFile, open, save, saveAs, print, pdf,
     undo, redo, cut, copy, paste, pasteInline, pastePlace, selectAll, erase, indent, outdent, properties,
     view, structure, moveUp, moveDown,
-    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, eraseCells, liquifyParagraphs, rewrapAll, count
+    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, eraseCells, liquifyParagraphs, rewrapAll, newWindow, revert, count
 };
 
 struct Chord {
@@ -66,6 +66,13 @@ struct WorkflowSettings {
     bool smartMerge{true};
     bool hiddenInfo{};
     bool changedParagraphs{};
+    int dragCollapsePercent{60};
+};
+
+struct AnalysisPreset {
+    std::wstring name;
+    StructureAnalysis rules;
+    bool operator==(const AnalysisPreset&) const = default;
 };
 
 struct Settings {
@@ -94,8 +101,8 @@ struct Settings {
     BusyCursorSettings busyCursor;
     std::array<CountVisibility, selectionCount> selectionCounts{defaultCounts};
     StructureAnalysis analysis;
-    StructureAnalysis customAnalysis;
-    unsigned analysisPreset{};
+    std::vector<AnalysisPreset> analysisPresets;
+    std::wstring analysisPreset{L"Balanced"};
     WorkflowSettings workflow;
     std::array<Chord, actionCount> keys{};
     Settings();

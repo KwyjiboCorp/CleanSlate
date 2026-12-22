@@ -404,7 +404,7 @@ void Editor::renderStatus() {
             editedCount_ = document_.editedParagraphs();
             editedCountRevision_ = document_.revision();
         }
-        add(document_.dirty() ? editedCount_ : 0, L"paragraph", L" ¶", true);
+        if (document_.dirty() && editedCount_) add(editedCount_, L"paragraph", L" ¶", true);
     }
     if (!counts.empty()) position += L"     " + counts;
     const auto button = statusButton();
@@ -543,7 +543,10 @@ void Editor::openMenu() {
         addMenuItem(menu, menuBase + static_cast<UINT>(action), name, enabled);
     };
 
-    for (const auto action : {Action::newFile, Action::open, Action::save, Action::saveAs, Action::print, Action::pdf}) add(action);
+    for (const auto action : {Action::newFile, Action::newWindow, Action::open, Action::save, Action::saveAs}) add(action);
+    add(Action::revert, !path_.empty() && document_.dirty());
+    add(Action::print);
+    add(Action::pdf);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::undo, document_.canUndo());
     add(Action::redo, document_.canRedo());

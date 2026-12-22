@@ -287,6 +287,44 @@ void Editor::synchronize(bool showCaret, std::optional<std::size_t> preferredPag
     updateIndicators();
 }
 
+HistoryView Editor::historyView() const {
+    auto rectangles = retainedRectangles_;
+    if (!rectanglePieces_.empty()) rectangles.push_back(rectanglePieces_);
+    return {document_.selection(), selectionBackward_, selectedRanges_, folded_, std::move(rectangles),
+        steppedFragments_, handleAnchor_, sectionCycle_, handleSequence_, keyboardMoveLevel_, handleAnchorHigher_};
+}
+
+void Editor::recordSelection(HistoryView before) {
+    const auto now = document_.selection();
+    if ((before.selection.length() || now.length() || !before.ranges.empty() || !selectedRanges_.empty()) &&
+        (before.selection != now || before.ranges != selectedRanges_ || before.backward != selectionBackward_)) {
+        document_.recordView(std::move(before));
+        typing_ = false;
+    }
+}
+
+void Editor::finishSelectionGesture() {
+    if (auto before = std::exchange(selectionGesture_, std::nullopt)) recordSelection(std::move(*before));
+}
+
+void Editor::restoreHistory(HistoryView view) {
+    typing_ = false;
+    clearMultipleSelection();
+    selectionBackward_ = view.backward;
+    selectedRanges_ = std::move(view.ranges);
+    folded_ = std::move(view.folds);
+    retainedRectangles_ = std::move(view.rectangles);
+    steppedFragments_ = std::move(view.fragments);
+    handleAnchor_ = view.handle;
+    handleAnchorHigher_ = view.higher;
+    sectionCycle_ = view.section;
+    handleSequence_ = std::move(view.sequence);
+    keyboardMoveLevel_ = view.moveLevel;
+    invalidateFolds();
+    synchronize(false);
+    updateTitle();
+}
+
 void Editor::selectText(Range range) {
     clearMultipleSelection();
     if (range != document_.selection()) clearSectionCycle();
@@ -301,6 +339,7 @@ void Editor::select(Range range, bool showCaret) {
 }
 
 void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, std::optional<std::size_t> preferredPage) {
+    const auto beforeView = historyView();
     std::wstring padded;
     std::size_t trailingBreak = 0;
     if (const auto point = std::exchange(virtualCaret_, std::nullopt);
@@ -330,6 +369,7 @@ void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, s
     selectionBackward_ = false;
     if (changed || document_.selection() != Range{careted, careted}) clearSectionCycle();
     if (changed) {
+        expandForEdit(span);
         std::erase_if(folded_, [&](SectionKey key) { return span.start < key.start && key.start < span.end; });
         for (auto& key : folded_) {
             if (key.start > span.start && key.start >= span.end) key.start = key.start - span.length() + inserted.size();
@@ -340,6 +380,7 @@ void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, s
         const auto& lines = document_.lines();
         oldLines = {lines[document_.lineAt(span.start).line].start, lines[document_.lineAt(span.end).line].end};
     }
+    document_.rememberView(beforeView);
     document_.replace(span, inserted, {careted, careted}, merge);
     if (oldLines) {
         const auto end = oldLines->end - span.length() + inserted.size();
@@ -364,18 +405,6 @@ void Editor::applyEdit() {
     auto span = change.replaced;
     span = {inputToDisplay(span.start), inputToDisplay(span.end)};
     if (!extendedSelection_) {
-        for (const auto& fold : projection_.folds) {
-            const bool touches = span.start < fold.display.end && span.end > fold.display.start;
-            const bool contains = span.start <= fold.display.start && span.end >= fold.display.end &&
-                (span.start < fold.display.start || span.end > fold.display.end);
-            if (touches && !contains) {
-                if (const auto key = foldedKey(fold)) std::erase(folded_, *key);
-                invalidateFolds();
-                inputText_ = current;
-                synchronize();
-                return;
-            }
-        }
         span = {projection_.toSource(span.start), projection_.toSource(span.end)};
     } else span = document_.selection();
     inputText_ = current;
@@ -450,7 +479,7 @@ LRESULT Editor::editMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) return wheel(message, wParam, lParam);
     if (!synchronizing_ && !drag_) {
         if (((message == WM_CHAR && wParam >= 32) || message == WM_IME_STARTCOMPOSITION) && !resolvePlacement()) return 0;
-        if (message == WM_CHAR && !composing_ && (overtyping_ || !selectedRanges_.empty()) && (wParam >= 32 || wParam == L'\t')) {
+        if (message == WM_CHAR && !composing_ && (wParam >= 32 || wParam == L'\t')) {
             const auto code = static_cast<wchar_t>(wParam);
             if (code >= 0xd800 && code <= 0xdbff) {
                 pendingSurrogate_ = code;
@@ -478,6 +507,11 @@ LRESULT Editor::editMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         if (message == WM_IME_STARTCOMPOSITION) {
             captureSelection();
+            if (!folded_.empty()) {
+                auto before = historyView();
+                expandForEdit(document_.selection());
+                if (before.folds != folded_) document_.recordView(std::move(before));
+            }
             before_ = editSelection();
             hasBefore_ = true;
             composing_ = true;
@@ -531,6 +565,7 @@ bool Editor::pageKey(UINT key, unsigned mods) {
         replaceSelected({});
         return true;
     }
+    const auto before = historyView();
     if (!selectedRanges_.empty() && (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN ||
         key == VK_HOME || key == VK_END || key == VK_PRIOR || key == VK_NEXT)) clearMultipleSelection();
     if (key == VK_INSERT && mods == 0) {
@@ -568,6 +603,7 @@ bool Editor::pageKey(UINT key, unsigned mods) {
                 target = {current.line + 1, 0};
         }
         moveOverwriteCaret(target);
+        recordSelection(before);
         return true;
     }
     if (virtualCaret_ && !(mods & shift) && (key == VK_BACK || key == VK_DELETE)) {
@@ -659,14 +695,6 @@ bool Editor::pageKey(UINT key, unsigned mods) {
             const bool back = key == VK_BACK;
             const auto bound = mods & control ? wordTarget(back) : back ? previousGlyph(text, caret) : nextGlyph(text, caret);
             const Range deleted = range.length() ? range : Range{std::min(bound, caret), std::max(bound, caret)};
-            if (!range.length()) {
-                for (const auto& fold : projection_.folds) {
-                    if (deleted.start < fold.source.end && deleted.end > fold.source.start) {
-                        if (const auto key = foldedKey(fold)) toggleFoldAt(*key);
-                        return true;
-                    }
-                }
-            }
             if (deleted.length()) replace(deleted, {}, !range.length(), activePage_);
             return true;
         }
@@ -679,6 +707,7 @@ bool Editor::pageKey(UINT key, unsigned mods) {
     typing_ = false;
     selectText(next);
     synchronize(true, destination, destinationRow);
+    recordSelection(before);
     return true;
 }
 
@@ -740,9 +769,14 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (scrollPress(point)) return 0;
         if (const auto handle = handleAt(point)) {
             beginDrag(*handle, point, wParam);
-        } else if ((GetKeyState(VK_MENU) & 0x8000) || !selectParagraphOnThirdClick(point)) {
-            if ((wParam & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000) ||
-                (GetKeyState(VK_MENU) & 0x8000) || !beginTextDrag(point)) clickPage(point, wParam);
+        } else {
+            selectionGesture_ = historyView();
+            if ((GetKeyState(VK_MENU) & 0x8000) || !selectParagraphOnThirdClick(point)) {
+                if ((wParam & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000) ||
+                    (GetKeyState(VK_MENU) & 0x8000) || !beginTextDrag(point)) clickPage(point, wParam);
+                else selectionGesture_.reset();
+            }
+            if (!mouseSelection_ && !rectangleGrab_) finishSelectionGesture();
         }
         return 0;
     }
@@ -755,6 +789,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (alt || (wParam & (MK_CONTROL | MK_SHIFT))) beginDrag(*handle, point, wParam);
             else toggleFoldAt(handleKey(*handle));
         } else {
+            selectionGesture_ = historyView();
             if (alt) { clickPage(point, wParam); return 0; }
             if (const auto page = textUnder(point)) {
                 const auto& text = document_.text();
@@ -775,6 +810,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     synchronize();
                 } else select({start, end});
             }
+            finishSelectionGesture();
         }
         return 0;
     }
@@ -813,6 +849,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             finishRectangle();
             retainedSelection_.reset();
             mouseSelection_.reset();
+            finishSelectionGesture();
             KillTimer(window_, selectionTimer);
             if (GetCapture() == workspace_) ReleaseCapture();
         } else if (marginGrab_) {
@@ -860,6 +897,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             repaintGutter();
         }
         if (rectangleGrab_) finishRectangle();
+        finishSelectionGesture();
         retainedSelection_.reset();
         mouseSelection_.reset();
         KillTimer(window_, selectionTimer);
@@ -931,6 +969,7 @@ void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bo
     };
     const auto section = scope(key, higher);
     if (!section) return;
+    auto before = historyView();
     auto ranges = selectionRanges();
     const auto previousAnchor = handleAnchor_;
     const bool repeat = previousAnchor == key && !ctrl && !shift && !handleSequence_.empty();
@@ -982,6 +1021,7 @@ void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bo
     verticalGoal_.reset();
     selectionBackward_ = false;
     synchronize(false);
+    recordSelection(std::move(before));
     SetFocus(edit_);
 }
 

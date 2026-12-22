@@ -255,6 +255,13 @@ private:
     bool busy() const { return !taskLabel_.empty(); }
     void runTask(std::wstring label, const std::function<void(const Progress&)>& work);
 
+    HistoryView historyView() const;
+    void recordSelection(HistoryView before);
+    void finishSelectionGesture();
+    void restoreHistory(HistoryView view);
+    void expandForEdit(Range span);
+    std::optional<HistoryView> selectionGesture_;
+
     Document document_;
     TextFormat format_;
     std::filesystem::path path_;
@@ -330,6 +337,7 @@ private:
         WPARAM clickModifiers{};
         SectionKey section;
         Range originalSelection;
+        bool originalBackward{};
         std::vector<Range> originalRanges;
         std::vector<ParagraphFragment> pieces;
         std::vector<Offset> dropOffsets;
@@ -346,6 +354,7 @@ private:
         ULONGLONG lastTick{};
         double scrollRemainder{};
         bool compact{};
+        bool autoCompact{};
         bool paragraphDrops{};
         bool controlDown{};
         bool shiftDown{};
@@ -362,10 +371,12 @@ private:
         std::vector<POINT> targets;
         std::vector<RowMotion> rows;
         std::vector<std::size_t> paintOrder;
-        struct FloatingRow { std::size_t index; int y; Range text; };
-        std::vector<FloatingRow> floatingRows;
+        struct FloatingRow { int y; Range text; bool hyphen; };
+        std::vector<FloatingRow> floatingRows, sourceFloatingRows;
+        int sourceFloatingHeight{}, sourceFloatingWidth{};
         std::optional<MovePreview> preview;
         Projection view;
+        std::optional<Projection> floatingView;
         ULONGLONG transition{};
         ULONGLONG snapStarted{};
     };
@@ -504,7 +515,7 @@ private:
     GridCopy copySelection(std::span<const Range> ranges, bool includeRectangles = true) const;
     bool writeGridClipboard(const GridCopy& copy, bool requireGrid = false);
     bool writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles = true);
-    void applyGridEdit(Snapshot snapshot, bool remapFolds = true);
+    void applyGridEdit(Snapshot snapshot, bool remapFolds = true, std::optional<HistoryView> before = {});
     void startPlacement();
     void tryPlacementClipboard();
     void cancelPlacementClipboard();
@@ -600,7 +611,7 @@ private:
     bool shortcut(UINT key);
     void switchView();
     void moveCurrent(int step, bool fromDialog = false);
-    void commitMove(MovePreview move);
+    void commitMove(MovePreview move, std::span<const ParagraphFragment> pieces = {});
     void print(bool exportPdf);
     void copy(bool cut, std::optional<Range> section = std::nullopt);
     void paste(std::optional<Range> section = std::nullopt, bool oneLine = false);

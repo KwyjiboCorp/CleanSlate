@@ -246,6 +246,7 @@ void Document::reset(std::wstring text) {
     current_ = {normalize(text), {}};
     undo_.clear();
     redo_.clear();
+    beforeEdit_.reset();
     updateStructure();
     markSaved();
 }
@@ -257,6 +258,8 @@ void Document::select(Range range) {
 }
 
 void Document::markSaved() {
+    ++savedGeneration_;
+    movedParagraphs_.clear();
     saved_ = current_.text;
     savedParagraphs_ = structure_.paragraphs;
     dirty_ = false;
@@ -277,17 +280,23 @@ void Document::setStructureAnalysis(const StructureAnalysis& rules) {
 
 std::size_t Document::editedParagraphs() const {
     if (!dirty_) return 0;
-    std::unordered_map<std::wstring_view, Offset> copies;
-    for (const auto range : savedParagraphs_) ++copies[segment(saved_, range)];
-    Offset matched = 0;
+    std::unordered_map<std::wstring_view, std::vector<Offset>> savedPositions;
+    for (std::size_t n = savedParagraphs_.size(); n > 0; --n)
+        savedPositions[segment(saved_, savedParagraphs_[n - 1])].push_back(n - 1);
+    // Keep an increasing sequence of unchanged paragraphs. Explicitly moved
+    // paragraphs never count as unchanged, even if they crossed a shorter block.
+    std::vector<Offset> unchanged;
     for (const auto range : structure_.paragraphs) {
-        const auto saved = copies.find(segment(current_.text, range));
-        if (saved != copies.end() && saved->second) {
-            --saved->second;
-            ++matched;
-        }
+        if (std::binary_search(movedParagraphs_.begin(), movedParagraphs_.end(), range.start)) continue;
+        const auto saved = savedPositions.find(segment(current_.text, range));
+        if (saved == savedPositions.end() || saved->second.empty()) continue;
+        const auto index = saved->second.back();
+        saved->second.pop_back();
+        const auto tail = std::lower_bound(unchanged.begin(), unchanged.end(), index);
+        if (tail == unchanged.end()) unchanged.push_back(index);
+        else *tail = index;
     }
-    return std::max(savedParagraphs_.size(), structure_.paragraphs.size()) - matched;
+    return std::max(savedParagraphs_.size(), structure_.paragraphs.size()) - unchanged.size();
 }
 
 Document::TextPosition Document::lineAt(Offset offset) const {
@@ -338,7 +347,23 @@ void Document::apply(Snapshot next, bool mergeUndo) {
     replace({start, oldEnd}, segment(next.text, {start, newEnd}), next.selection, mergeUndo);
 }
 
+void Document::applyMove(Snapshot next, const MovePreview& move, std::span<const ParagraphFragment> pieces) {
+    std::vector<Offset> moved;
+    for (const auto offset : movedParagraphs_) moved.push_back(move.map(offset));
+    for (const auto& piece : pieces) {
+        auto paragraph = std::lower_bound(structure_.paragraphs.begin(), structure_.paragraphs.end(), piece.source.start,
+            [](Range body, Offset offset) { return body.start < offset; });
+        for (; paragraph != structure_.paragraphs.end() && paragraph->end <= piece.source.end; ++paragraph)
+            moved.push_back(move.map(paragraph->start));
+    }
+    apply(std::move(next));
+    std::sort(moved.begin(), moved.end());
+    moved.erase(std::unique(moved.begin(), moved.end()), moved.end());
+    movedParagraphs_ = std::move(moved);
+}
+
 void Document::replace(Range span, std::wstring_view inserted, Range selection, bool mergeUndo) {
+    auto view = std::exchange(beforeEdit_, std::nullopt);
     const auto replaced = segment(current_.text, span);
     if (replaced == inserted) {
         select(selection);
@@ -346,14 +371,25 @@ void Document::replace(Range span, std::wstring_view inserted, Range selection, 
     }
     Patch patch{span.start, inserted.size(), std::wstring(replaced)};
     current_.text.replace(span.start, span.length(), inserted);
-    if (!mergeUndo || undo_.empty()) pushHistory(undo_, HistoryStep{{}, current_.selection});
+    if (!mergeUndo || undo_.empty() || undo_.back().patches.empty())
+        pushHistory(undo_, HistoryStep{{}, view ? std::move(*view) : HistoryView{current_.selection}, movedParagraphs_, savedGeneration_});
+    std::erase_if(movedParagraphs_, [&](Offset offset) { return span.start < offset && offset < span.end; });
+    for (auto& offset : movedParagraphs_)
+        if (offset > span.start && offset >= span.end) offset = offset - span.length() + inserted.size();
     undo_.back().patches.push_back(std::move(patch));
     redo_.clear();
     select(selection);
     updateStructure();
 }
 
-bool Document::restore(std::vector<HistoryStep>& from, std::vector<HistoryStep>& to) {
+void Document::rememberView(HistoryView before) { beforeEdit_ = std::move(before); }
+
+void Document::recordView(HistoryView before) {
+    pushHistory(undo_, HistoryStep{{}, std::move(before), {}, savedGeneration_});
+    redo_.clear();
+}
+
+bool Document::restore(std::vector<HistoryStep>& from, std::vector<HistoryStep>& to, HistoryView* view) {
     if (from.empty()) return false;
     auto step = std::move(from.back());
     from.pop_back();
@@ -364,15 +400,24 @@ bool Document::restore(std::vector<HistoryStep>& from, std::vector<HistoryStep>&
         i->text = std::move(prior);
     }
     std::reverse(step.patches.begin(), step.patches.end());
-    std::swap(step.selection, current_.selection);
+    const auto selection = step.view.selection;
+    if (view) std::swap(step.view, *view);
+    else step.view.selection = current_.selection;
+    current_.selection = selection;
+    const bool changed = !step.patches.empty();
+    if (changed) {
+        if (step.savedGeneration != savedGeneration_) step.moved.clear();
+        step.savedGeneration = savedGeneration_;
+        std::swap(step.moved, movedParagraphs_);
+    }
     pushHistory(to, std::move(step));
-    updateStructure();
+    if (changed) updateStructure();
     return true;
 }
 
-bool Document::undo() { return restore(undo_, redo_); }
+bool Document::undo(HistoryView* view) { return restore(undo_, redo_, view); }
 
-bool Document::redo() { return restore(redo_, undo_); }
+bool Document::redo(HistoryView* view) { return restore(redo_, undo_, view); }
 
 void Document::updateStructure() {
     ++revision_;
@@ -887,26 +932,45 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
             return std::lower_bound(rows.begin(), rows.end(), offset,
                 [](Range row, Offset start) { return row.start < start; });
         };
-        const auto first = rowAt(section.start);
-        const auto end = rowAt(section.end);
-        if (end - first <= 3) continue;
         const auto body = segment(text, section);
         const auto lines = logicalRows(body);
-        Offset paragraphs = 0, lastParagraphStart = 0;
+        std::vector<Range> paragraphs;
         bool inParagraph = false;
-        for (const auto line : lines) {
+        for (auto line : lines) {
             const auto value = segment(body, line);
             const bool content = !std::all_of(value.begin(), value.end(), trivialCharacter);
-            if (content && !inParagraph) {
-                ++paragraphs;
-                lastParagraphStart = section.start + line.start;
-            }
+            line.start += section.start;
+            line.end += section.start;
+            if (content && !inParagraph) paragraphs.push_back(line);
+            else if (content) paragraphs.back().end = line.end;
             inParagraph = content;
         }
-        const bool twoTailRows = end - rowAt(lastParagraphStart) > 1;
+        if (paragraphs.empty()) continue;
+        const auto first = rowAt(paragraphs.front().start);
+        const auto through = paragraphs.back().end;
+        const auto end = rowAt(through);
+        if (end - first <= 3) continue;
+        auto opening = first;
+        if (paragraphs.size() > 1 && rowAt(paragraphs.front().end) - first <= 2 &&
+            rowAt(paragraphs[1].start) + 1 < end) {
+            const auto headingEnd = paragraphs.front().end;
+            const auto second = paragraphs[1].start;
+            result.text.append(segment(text, {copied, headingEnd}));
+            const auto gap = result.text.size();
+            result.text += L"\n\n";
+            Projection::Fold separator{{headingEnd, second}, {gap, gap + 2}, section.start,
+                {gap + 2, gap + 2}, {}, {gap + 1, gap + 1}, {}, section.end};
+            separator.anchorRow = std::prev(rowAt(headingEnd))->start;
+            separator.visibleThrough = second;
+            result.folds.push_back(separator);
+            copied = second;
+            opening = rowAt(second);
+        }
+        const auto lastParagraph = rowAt(paragraphs.back().start);
+        const bool twoTailRows = end - std::max(lastParagraph, opening + 1) > 1;
         const auto penultimate = std::prev(end, twoTailRows ? 2 : 1);
         const auto last = std::prev(end);
-        result.text.append(segment(text, {copied, first->end}));
+        result.text.append(segment(text, {copied, opening->end}));
         const auto displayStart = result.text.size();
         result.text += L'\n';
         const auto markerStart = result.text.size();
@@ -914,7 +978,7 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
         const Range marker{markerStart, result.text.size()};
         const auto infoStart = result.text.size();
         if (additionalInfo) {
-            if (paragraphs > 1) result.text += L" [" + std::to_wstring(paragraphs) + L" paragraphs]";
+            if (paragraphs.size() > 1) result.text += L" [" + std::to_wstring(paragraphs.size()) + L" paragraphs]";
             else result.text += L" [" + std::to_wstring(end - first - 3) + L" lines]";
         }
         const Range info{infoStart, result.text.size()};
@@ -940,8 +1004,9 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
         if (retained < penultimate->end && column > prefix) result.text.append(column - prefix, L' ');
         const auto displayEnd = result.text.size();
         const auto tail = [&](Offset source) { return displayEnd + source - retained; };
-        result.folds.push_back({{first->end, retained}, {displayStart, displayEnd}, section.start,
-            marker, info, {markerStart, tail(penultimate->end)}, twoTailRows ? Range{tail(last->start), tail(last->end)} : Range{}, section.end});
+        result.folds.push_back({{opening->end, retained}, {displayStart, displayEnd}, section.start,
+            marker, info, {markerStart, tail(penultimate->end)}, twoTailRows ? Range{tail(last->start), tail(last->end)} : Range{},
+            section.end, opening->start, through});
         copied = retained;
         hiddenThrough = section.end;
     }
@@ -956,11 +1021,11 @@ std::vector<Range> compactRows(std::span<const Range> rows, const Projection& pr
     Offset hiddenThrough = 0;
     for (const auto row : rows) {
         if (row.start < hiddenThrough) continue;
-        if (fold != projection.folds.end() && fold->sectionEnd && row.start == fold->section) {
+        if (fold != projection.folds.end() && fold->sectionEnd && row.start == fold->anchorRow) {
             visible.push_back({projection.toDisplay(row.start), fold->display.start});
             visible.push_back(fold->secondRow);
             if (fold->lastRow.length()) visible.push_back(fold->lastRow);
-            hiddenThrough = fold->sectionEnd;
+            hiddenThrough = fold->visibleThrough;
             ++fold;
         } else visible.push_back({projection.toDisplay(row.start), projection.toDisplay(row.end)});
     }
@@ -1007,11 +1072,11 @@ std::vector<Page> projectPages(const std::vector<Page>& printed, const Projectio
         for (const auto& row : page.rows) {
             if (row.source.start < hiddenThrough) continue;
             if (next != projection.folds.end() && next->sectionEnd) {
-                if (row.source.start == next->section) {
+                if (row.source.start == next->anchorRow) {
                     append({projection.toDisplay(row.source.start), next->display.start});
                     append(next->secondRow);
                     if (next->lastRow.length()) append(next->lastRow);
-                    hiddenThrough = next->sectionEnd;
+                    hiddenThrough = next->visibleThrough;
                     ++next;
                 } else append({projection.toDisplay(row.source.start), projection.toDisplay(row.source.end)});
                 continue;

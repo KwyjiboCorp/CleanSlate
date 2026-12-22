@@ -109,6 +109,19 @@ struct MovePreview {
     [[nodiscard]] Offset mapSlot(Offset source) const;
 };
 
+struct HistoryView {
+    Range selection;
+    bool backward{};
+    std::vector<Range> ranges;
+    std::vector<SectionKey> folds;
+    std::vector<std::vector<Range>> rectangles;
+    std::vector<ParagraphFragment> fragments;
+    std::optional<SectionKey> handle, section;
+    std::vector<Range> sequence;
+    std::optional<std::size_t> moveLevel;
+    bool higher{};
+};
+
 class Document {
 public:
     Document();
@@ -127,6 +140,7 @@ public:
 
     void reset(std::wstring text = {});
     void select(Range range);
+    [[nodiscard]] const std::wstring& savedText() const { return saved_; }
     void markSaved();
     void setStructureAnalysis(const StructureAnalysis& rules);
     [[nodiscard]] std::size_t editedParagraphs() const;
@@ -139,8 +153,11 @@ public:
         bool joinNext = false) const;
     void replace(Range span, std::wstring_view inserted, Range selection, bool mergeUndo = false);
     void apply(Snapshot next, bool mergeUndo = false);
-    bool undo();
-    bool redo();
+    void applyMove(Snapshot next, const MovePreview& move, std::span<const ParagraphFragment> pieces);
+    void rememberView(HistoryView before);
+    void recordView(HistoryView before);
+    bool undo(HistoryView* view = nullptr);
+    bool redo(HistoryView* view = nullptr);
 
     [[nodiscard]] std::optional<MovePreview> previewMove(std::size_t level, std::size_t from, std::size_t insertion) const;
     [[nodiscard]] std::optional<MovePreview> previewStep(std::size_t level, std::span<const Range> selected, int direction) const;
@@ -157,10 +174,18 @@ private:
     std::size_t revision_{};
     bool dirty_{};
     struct Patch { Offset start, length; std::wstring text; };
-    struct HistoryStep { std::vector<Patch> patches; Range selection; };
+    struct HistoryStep {
+        std::vector<Patch> patches;
+        HistoryView view;
+        std::vector<Offset> moved;
+        std::size_t savedGeneration{};
+    };
+    std::vector<Offset> movedParagraphs_;
+    std::size_t savedGeneration_{};
+    std::optional<HistoryView> beforeEdit_;
     std::vector<HistoryStep> undo_;
     std::vector<HistoryStep> redo_;
-    bool restore(std::vector<HistoryStep>& from, std::vector<HistoryStep>& to);
+    bool restore(std::vector<HistoryStep>& from, std::vector<HistoryStep>& to, HistoryView* view);
     std::optional<MovePreview> previewMove(std::span<const Range> groups, std::size_t from, std::size_t insertion) const;
     MovePreview reorderGroups(std::span<const Range> groups, std::span<const std::size_t> order) const;
     void updateStructure();
@@ -197,7 +222,7 @@ struct Projection {
         Range display;
         Offset section;
         Range marker, info, secondRow, lastRow;
-        Offset sectionEnd{};
+        Offset sectionEnd{}, anchorRow{}, visibleThrough{};
     };
     std::wstring text;
     std::vector<Fold> folds;

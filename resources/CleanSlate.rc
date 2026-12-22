@@ -4,8 +4,8 @@
 IDI_CLEANSLATE ICON "CleanSlate.ico"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,0,0
-PRODUCTVERSION 0,6,0,0
+FILEVERSION 0,6,1,0
+PRODUCTVERSION 0,6,1,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.0"
+            VALUE "FileVersion", "0.6.1"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.0"
+            VALUE "ProductVersion", "0.6.1"
         END
     END
     BLOCK "VarFileInfo"
@@ -81,6 +81,9 @@ BEGIN
     GROUPBOX "Structure analysis", 1300, 7, 7, 380, 205
     LTEXT "Preset", 1301, 16, 23, 55, 11
     COMBOBOX IDC_ANALYSIS_PRESET, 80, 20, 140, 70, CBS_DROPDOWNLIST | WS_TABSTOP
+    PUSHBUTTON "Add...", IDC_ADD_PRESET, 230, 20, 42, 14
+    PUSHBUTTON "Rename...", IDC_RENAME_PRESET, 277, 20, 48, 14
+    PUSHBUTTON "Remove", IDC_REMOVE_PRESET, 330, 20, 44, 14
     LTEXT "Multiplier", 1302, 159, 45, 54, 11
     AUTOCHECKBOX "Preceding empty lines", 1031, 16, 60, 137, 12
     EDITTEXT 1036, 166, 59, 35, 13, ES_NUMBER | WS_TABSTOP
@@ -107,6 +110,8 @@ BEGIN
     AUTOCHECKBOX "Smart in-line merger", IDC_SMART_MERGE, 16, 255, 169, 12
     AUTOCHECKBOX "Additional info for hidden sections", IDC_HIDDEN_INFO, 193, 235, 179, 12
     AUTOCHECKBOX "Show edited paragraph count", IDC_EDITED_PARAGRAPHS, 193, 255, 179, 12
+    LTEXT "Collapse drag above workspace height (%)", 1308, 16, 275, 187, 12
+    EDITTEXT IDC_DRAG_COLLAPSE, 209, 272, 35, 13, ES_NUMBER | WS_TABSTOP
     DEFPUSHBUTTON "Save", IDOK, 278, 352, 51, 14
     PUSHBUTTON "Cancel", IDCANCEL, 335, 352, 51, 14
 END
@@ -122,4 +127,15 @@ BEGIN
     PUSHBUTTON "Move up", IDC_MOVE_UP, 68, 55, 52, 14
     PUSHBUTTON "Move down", IDC_MOVE_DOWN, 125, 55, 55, 14
     DEFPUSHBUTTON "Close", IDCANCEL, 185, 55, 50, 14
+END
+
+IDD_PRESET_NAME DIALOGEX 0, 0, 216, 63
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Preset name"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Name", -1, 8, 10, 34, 11
+    EDITTEXT IDC_PRESET_NAME, 44, 8, 164, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "OK", IDOK, 102, 38, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 158, 38, 50, 14
 END

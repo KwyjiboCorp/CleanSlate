@@ -98,7 +98,7 @@ std::optional<SectionKey> Editor::foldMarkerAt(POINT point) const {
     const auto row = settings_.paged ? pages()[page].rows[index].source : plain_.rows[index];
     const auto next = std::lower_bound(projection_.folds.begin(), projection_.folds.end(), row.start,
         [](const Projection::Fold& fold, Offset start) { return fold.marker.end <= start; });
-    if (next == projection_.folds.end() || next->marker.start < row.start || next->marker.end > row.end) return {};
+    if (next == projection_.folds.end() || !next->marker.length() || next->marker.start < row.start || next->marker.end > row.end) return {};
     const auto positions = textPositions(segment(projection_.text, row));
     const auto top = body.top + pageUnit(static_cast<int>(index) * paperLine);
     const auto x = point.x - body.left;
@@ -144,10 +144,27 @@ void Editor::openFoldMenu(POINT point) {
     SetFocus(edit_);
 }
 
+void Editor::expandForEdit(Range span) {
+    if (folded_.empty()) return;
+    const auto& structure = document_.structure();
+    const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
+    const auto anchor = caretAt(caret);
+    if (!std::erase_if(folded_, [&](SectionKey key) {
+        const auto section = structure.sectionAt(key);
+        return section && (span.length() ? span.start < section->end && section->start < span.end :
+            section->start <= span.start && span.start <= section->end);
+    })) return;
+    invalidateFolds();
+    synchronize(false);
+    const auto now = caretAt(caret);
+    scrollTo({viewportScroll_.x + now.x - anchor.x, viewportScroll_.y + now.y - anchor.y});
+}
+
 void Editor::toggleFoldAt(SectionKey key) {
     captureSelection();
     const auto section = document_.structure().sectionAt(key);
     if (!section) return;
+    auto prior = historyView();
     auto before = caretAt(key.start);
     before.y = std::clamp<LONG>(before.y, canvasTop(), std::max(canvasTop(), canvasHeight_ - plainLine_));
     if (foldedKey(*section)) {
@@ -159,6 +176,8 @@ void Editor::toggleFoldAt(SectionKey key) {
         if (!canFold(*section)) return;
         folded_.push_back(key);
     }
+    document_.recordView(std::move(prior));
+    typing_ = false;
     virtualCaret_.reset();
     invalidateFolds();
     synchronize(false);

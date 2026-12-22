@@ -409,6 +409,7 @@ bool Editor::rectangleKey(UINT key, unsigned modifiers) {
     if (!gridNavigationKey(key)) return false;
     const bool continuing = keyboardRectangle_;
     if (!continuing) {
+        selectionGesture_ = historyView();
         const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
         beginRectangle(virtualCaret_ ? *virtualCaret_ : gridAt(caret), (modifiers & control) != 0);
         keyboardRectangle_ = true;
@@ -424,6 +425,7 @@ bool Editor::rectangleKey(UINT key, unsigned modifiers) {
 void Editor::finishRectangle() {
     if (!rectangleActive()) return;
     keyboardRectangle_ = rectangleGrab_ = movingRectangleAnchor_ = false;
+    finishSelectionGesture();
     layoutViewport();
     repaintGutter();
 }
@@ -488,7 +490,8 @@ bool Editor::writeGridClipboard(const GridCopy& selected, bool requireGrid) {
     return !requireGrid;
 }
 
-void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds) {
+void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds, std::optional<HistoryView> before) {
+    document_.rememberView(before ? std::move(*before) : historyView());
     typing_ = false;
     selectionBackward_ = false;
     verticalGoal_.reset();
@@ -497,6 +500,7 @@ void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds) {
         // Preserve folds wholly before or after the changed span.
         const auto change = difference(document_.text(), snapshot.text,
             {document_.text().size(), document_.text().size()}, snapshot.text.size());
+        expandForEdit(change.replaced);
         const auto end = change.replaced.end;
         std::erase_if(folded_, [&](SectionKey key) {
             const auto section = document_.structure().sectionAt(key);
@@ -516,7 +520,8 @@ void Editor::replaceSelected(std::wstring_view inserted) {
         replace(document_.selection(), inserted);
         return;
     }
-    const auto ranges = selectionRanges();
+    const auto ranges = mergeRanges(selectionRanges());
+    auto before = historyView();
     clearMultipleSelection();
     std::wstring text;
     text.reserve(document_.text().size());
@@ -528,7 +533,7 @@ void Editor::replaceSelected(std::wstring_view inserted) {
         cursor = range.end;
     }
     text.append(std::wstring_view(document_.text()).substr(cursor));
-    applyGridEdit({std::move(text), {caret, caret}});
+    applyGridEdit({std::move(text), {caret, caret}}, true, std::move(before));
 }
 
 void Editor::indent(bool increase) {
@@ -541,10 +546,11 @@ void Editor::indent(bool increase) {
     auto change = indentLines(document_.text(), document_.lines(), ranges, increase);
     if (change.text == document_.text()) return;
     const bool multiple = !selectedRanges_.empty();
+    auto before = historyView();
     clearMultipleSelection();
     if (multiple) selectedRanges_ = std::move(change.ranges);
     const auto caret = multiple ? selectedRanges_.front() : change.ranges.front();
-    applyGridEdit({std::move(change.text), caret});
+    applyGridEdit({std::move(change.text), caret}, true, std::move(before));
 }
 
 bool Editor::selectionContainsParagraphBreak() const {
@@ -649,9 +655,10 @@ void Editor::transformText(Action action, std::optional<Range> section) {
     }
 
     if (!transformed || *transformed == original) return;
+    auto before = historyView();
     clearMultipleSelection();
     selectedRanges_ = std::move(selections);
-    applyGridEdit({std::move(*transformed), active});
+    applyGridEdit({std::move(*transformed), active}, true, std::move(before));
 }
 
 const Editor::PlainLayout& Editor::visiblePlain() const { return placement_ ? placement_->plain : plain_; }

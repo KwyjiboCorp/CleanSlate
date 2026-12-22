@@ -519,9 +519,9 @@ void configurableHierarchyAndSplices() {
     require(section && section->snapshot.text == L"Alpha\n\nGamma\n\nDelta\n\n\nBeta",
         "A section carries its own preceding separator");
     document.apply(before->snapshot);
-    require(document.editedParagraphs() == 0, "Reordering intact paragraphs does not count as editing their text");
+    require(document.editedParagraphs() == 1, "Reordering intact paragraphs marks the moved paragraph");
     document.replace({0, 1}, L"a", {});
-    require(document.editedParagraphs() == 1, "The edited count compares individual paragraphs to the last save");
+    require(document.editedParagraphs() == 2, "The count includes edits and moved paragraphs");
 
     document.reset(L"prefix one  tail\n\nother  two suffix\n\nrectangle");
     const auto one = document.text().find(L"one");
@@ -553,6 +553,48 @@ void compactFoldLayout() {
         "A fold stops qualifying once its apparent lines shrink to three or fewer");
 }
 
+void viewHistoryAndMovedParagraphs() {
+    Document document;
+    document.setStructureAnalysis({});
+    document.reset(L"Alpha\n\nBeta\n\nGamma");
+    HistoryView before;
+    before.selection = {0, 0};
+    document.recordView(before);
+    document.select({0, 5});
+    HistoryView current;
+    current.selection = document.selection();
+    const auto revision = document.revision();
+    require(document.undo(&current) && document.selection() == Range{0, 0} && !document.dirty(),
+        "Undo restores selection without touching document text");
+    current.selection = document.selection();
+    require(document.redo(&current) && document.selection() == Range{0, 5} && document.revision() == revision,
+        "Redo restores selection without rebuilding the structure");
+
+    const auto selected = document.fragments(std::array{Range{0, 5}});
+    auto move = document.previewSplice(selected, document.text().size(), false, true, true);
+    require(move.has_value(), "A move to the end is valid");
+    document.applyMove(std::move(move->snapshot), *move, selected);
+    require(document.editedParagraphs() == 1, "The moved paragraph counts as edited");
+    require(document.undo() && document.editedParagraphs() == 0, "Undo removes the move from the edited count");
+    require(document.redo() && document.editedParagraphs() == 1, "Redo restores the moved paragraph count");
+    document.markSaved();
+    require(document.editedParagraphs() == 0, "Saving resets the edited count");
+}
+
+void compactHeadingFold() {
+    const std::wstring source = L" \nTitle\nSubtitle\n\n\nFirst body line\nHidden body line\nLast visible words in the tail\nFinal row\n  \n";
+    const auto scope = Range{0, source.size()};
+    const auto rows = logicalRows(source);
+    const auto projection = projectCompactFolds(source, {scope}, rows, false);
+    const auto visible = compactRows(rows, projection);
+    require(visible.size() == 9, "Folding preserves the surrounding blank rows and keeps one blank below a heading");
+    require(projection.text.starts_with(L" \nTitle\nSubtitle\n\nFirst body line\n( . . . )"),
+        "A short heading remains in full before the body opening and fold indicator");
+    require(projection.text.ends_with(L"Final row\n  \n"), "Trailing trivial lines stay in the document view");
+    const auto first = source.find(L"First body");
+    require(projection.toSource(projection.toDisplay(first)) == first, "A compressed heading gap preserves body offsets");
+}
+
 int main() {
     try {
         structure();
@@ -561,6 +603,8 @@ int main() {
         edits();
         configurableHierarchyAndSplices();
         compactFoldLayout();
+        viewHistoryAndMovedParagraphs();
+        compactHeadingFold();
         folds();
         foldedPrintLayout();
         reusePrintedRows();
