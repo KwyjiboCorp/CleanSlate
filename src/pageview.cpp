@@ -319,7 +319,9 @@ void Editor::drawRows(HDC dc, const RECT& body, std::size_t count, const Page* p
     if (!count) return;
     const auto saved = SaveDC(dc);
     const int clipLeft = page ? body.left : marginOffset() + scale(gutterWidth);
-    IntersectClipRect(dc, clipLeft, std::max(0L, body.top), body.right, body.bottom);
+    const auto edge = page && settings_.workflow.hiddenInfo && !projection_.folds.empty()
+        ? body.right + pageUnit(paperMargin) - scale(5) : body.right;
+    IntersectClipRect(dc, clipLeft, std::max(0L, body.top), edge, body.bottom);
     RECT dirty{};
     if (GetClipBox(dc, &dirty) != NULLREGION) {
         const auto colors = palette();

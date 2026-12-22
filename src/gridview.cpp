@@ -118,6 +118,52 @@ std::vector<Range> Editor::selectionRanges() const {
     return selectedRanges_.empty() ? std::vector{document_.selection()} : selectedRanges_;
 }
 
+std::vector<ParagraphFragment> Editor::workflowFragments() const {
+    if (!steppedFragments_.empty()) return steppedFragments_;
+    auto selected = mergeRanges(selectionRanges());
+    auto rectangles = retainedRectangles_;
+    if (!rectanglePieces_.empty()) rectangles.push_back(rectanglePieces_);
+    std::vector<ParagraphFragment> fragments;
+    std::vector<Range> occupied;
+    for (std::size_t n = 0; n < rectangles.size(); ++n) {
+        const auto covered = mergeRanges(occupied);
+        const auto add = [&](Range part) {
+            fragments.push_back({part, false, false, n + 1});
+            occupied.push_back(part);
+        };
+        for (const auto part : rectangles[n]) {
+            auto cursor = part.start;
+            for (const auto taken : covered) {
+                if (taken.end <= cursor) continue;
+                if (taken.start >= part.end) break;
+                if (cursor < taken.start) add({cursor, taken.start});
+                cursor = std::max(cursor, taken.end);
+            }
+            if (cursor < part.end) add({cursor, part.end});
+        }
+    }
+    const auto covered = mergeRanges(std::move(occupied));
+    std::vector<Range> remainder;
+    auto first = covered.begin();
+    for (auto part : selected) {
+        while (first != covered.end() && first->end <= part.start) ++first;
+        auto cursor = part.start;
+        for (auto overlap = first; overlap != covered.end() && overlap->start < part.end; ++overlap) {
+            if (overlap->start > cursor) remainder.push_back({cursor, overlap->start});
+            cursor = std::max(cursor, overlap->end);
+        }
+        if (cursor < part.end) remainder.push_back({cursor, part.end});
+    }
+    auto linear = document_.fragments(remainder);
+    fragments.insert(fragments.end(), linear.begin(), linear.end());
+    std::vector<Offset> origins(rectangles.size() + 1);
+    for (std::size_t n = 0; n < rectangles.size(); ++n)
+        if (!rectangles[n].empty()) origins[n + 1] = rectangles[n].front().start;
+    const auto start = [&](const ParagraphFragment& part) { return part.rectangle ? origins[part.rectangle] : part.source.start; };
+    std::stable_sort(fragments.begin(), fragments.end(), [&](const auto& a, const auto& b) { return start(a) < start(b); });
+    return fragments;
+}
+
 bool Editor::hasSelection() const {
     if (!selectedRanges_.empty()) return std::any_of(selectedRanges_.begin(), selectedRanges_.end(),
         [](Range span) { return span.length() > 0; });
@@ -131,6 +177,11 @@ void Editor::clearMultipleSelection() {
     rectangleAnchor_.reset();
     rectangleBase_.clear();
     rectangleRows_.clear();
+    rectanglePieces_.clear();
+    retainedRectangles_.clear();
+    steppedFragments_.clear();
+    handleAnchor_.reset();
+    handleSequence_.clear();
     retainedRectangleBreaks_.clear();
     virtualCaret_.reset();
     rectangleGrab_ = keyboardRectangle_ = movingRectangleAnchor_ = false;
@@ -157,7 +208,10 @@ std::vector<Offset> Editor::rectangleBreaks() const {
 void Editor::retainSelectionForClick() {
     auto ranges = mergeRanges(selectionRanges());
     auto breaks = rectangleBreaks();
+    auto rectangles = std::move(retainedRectangles_);
+    if (!rectanglePieces_.empty()) rectangles.push_back(std::move(rectanglePieces_));
     clearMultipleSelection();
+    retainedRectangles_ = std::move(rectangles);
     retainedSelection_ = std::move(ranges);
     retainedRectangleBreaks_ = std::move(breaks);
 }
@@ -295,6 +349,10 @@ void Editor::revealGrid(GridPoint point) {
 }
 
 void Editor::moveOverwriteCaret(GridPoint point) {
+    if (settings_.paged || settings_.wrap) {
+        const auto limit = settings_.paged ? (paperWidth - 2 * paperMargin) / std::max(1, asciiAdvance_) : wrapColumns();
+        point.column = std::min<Offset>(point.column, std::max(1, limit));
+    }
     const auto row = gridRow(point.line);
     const auto offset = gridOffset(point);
     selectText({offset, offset});
@@ -325,6 +383,8 @@ void Editor::setRectangle(GridPoint point, bool moveAnchor) {
             spans.push_back({gridOffset({line, box.first.column}), gridOffset({line, box.last.column})});
         }
     }
+    rectanglePieces_ = spans;
+    std::erase_if(rectanglePieces_, [](Range span) { return !span.length(); });
     if (!rectangleBase_.empty()) {
         spans.insert(spans.end(), rectangleBase_.begin(), rectangleBase_.end());
         spans = mergeRanges(std::move(spans));
@@ -409,7 +469,11 @@ GridCopy Editor::copySelection(std::span<const Range> ranges, bool includeRectan
 }
 
 bool Editor::writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles) {
-    return writeGridClipboard(copySelection(ranges, includeRectangles));
+    auto copied = copySelection(ranges, includeRectangles);
+    if (includeRectangles && ((!rectangleAnchor_ && ranges.size() > 1) ||
+        !rectangleBase_.empty() || !retainedRectangles_.empty()))
+        copied.text = document_.fragmentText(workflowFragments(), settings_.workflow.combinePartial, settings_.workflow.smartMerge);
+    return writeGridClipboard(copied);
 }
 
 bool Editor::writeGridClipboard(const GridCopy& selected, bool requireGrid) {
@@ -547,7 +611,7 @@ void Editor::transformText(Action action, std::optional<Range> section) {
             auto flattened = inlinePaste(line);
             if (paragraphs) {
                 if (flattened.empty()) continue;
-                const auto indent = structure.sectionOrder({range.start, 1}) - 1;
+                const auto indent = structure.paragraphIndent(range.start);
                 flattened.insert(0, std::min(indent, line.size()), L'\t');
             }
             if (flattened != line) edits.push_back({range, std::move(flattened)});

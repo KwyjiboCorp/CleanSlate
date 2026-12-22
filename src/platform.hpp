@@ -55,6 +55,19 @@ struct BusyCursorSettings {
     int y{12};
 };
 
+enum class CountVisibility { hidden, always, selection };
+inline constexpr std::array<CountVisibility, selectionCount> defaultCounts{
+    CountVisibility::selection, CountVisibility::selection, CountVisibility::selection,
+    CountVisibility::always, CountVisibility::selection
+};
+
+struct WorkflowSettings {
+    bool combinePartial{true};
+    bool smartMerge{true};
+    bool hiddenInfo{};
+    bool changedParagraphs{};
+};
+
 struct Settings {
     bool dark{};
     bool systemTheme{};
@@ -79,7 +92,11 @@ struct Settings {
     int chromeFadeMs{310};
     int chromeOpacityPercent{80};
     BusyCursorSettings busyCursor;
-    std::array<bool, selectionCount> selectionCounts{true, true, true, true, true};
+    std::array<CountVisibility, selectionCount> selectionCounts{defaultCounts};
+    StructureAnalysis analysis;
+    StructureAnalysis customAnalysis;
+    unsigned analysisPreset{};
+    WorkflowSettings workflow;
     std::array<Chord, actionCount> keys{};
     Settings();
     static Settings load(const std::filesystem::path& path);

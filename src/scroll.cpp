@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace slate {
 
@@ -44,8 +45,30 @@ Editor::PlainLayout Editor::makePlainLayout(std::wstring_view text, std::span<co
 }
 
 void Editor::updatePlainLayout() {
-    plain_ = projection_.folds.empty() ? makePlainLayout(projection_.text, document_.lines())
-        : makePlainLayout(projection_.text, logicalRows(projection_.text));
+    if (projection_.folds.empty()) {
+        plain_ = makePlainLayout(projection_.text, document_.lines());
+        return;
+    }
+    const auto source = apparentRows(document_.text());
+    plain_ = {};
+    plain_.rows = compactRows(source, projection_);
+    if (settings_.wrap) {
+        plain_.columns = wrapColumns();
+        plain_.width = plain_.columns * std::max(1, asciiAdvance_);
+        const auto wrapped = wrapLines(document_.text(), document_.lines(), plain_.columns);
+        plain_.hyphens.resize(plain_.rows.size());
+        for (std::size_t n = 0; n < plain_.rows.size(); ++n) {
+            const auto& row = plain_.rows[n];
+            const auto start = projection_.toSource(row.start);
+            const auto match = std::lower_bound(wrapped.begin(), wrapped.end(), start,
+                [](const WrappedLine& candidate, Offset source) { return candidate.source.start < source; });
+            plain_.hyphens[n] = match != wrapped.end() && match->source.start == start &&
+                projection_.toDisplay(match->source.end) == row.end && match->hyphen;
+        }
+    } else {
+        for (const auto row : plain_.rows)
+            plain_.width = std::max(plain_.width, static_cast<int>(gridColumns(segment(projection_.text, row))) * std::max(1, asciiAdvance_));
+    }
 }
 
 int Editor::storedWrapColumns() const {
@@ -54,6 +77,7 @@ int Editor::storedWrapColumns() const {
 }
 
 bool Editor::wrapSnapped() const {
+    if (zoomWrapColumns_) return false;
     if (settings_.wrapSnap == WrapSnap::always) return true;
     if (settings_.wrapSnap == WrapSnap::never) return false;
     const auto stored = plainBody().left + viewportScroll_.x +
@@ -63,12 +87,13 @@ bool Editor::wrapSnapped() const {
 
 int Editor::wrapGuideEdge() const {
     if (!wrapSnapped())
-        return plainBody().left + pageUnit(storedWrapColumns() * std::max(1, asciiAdvance_)) + scale(gutterWidth);
+        return plainBody().left + pageUnit(zoomWrapColumns_.value_or(storedWrapColumns()) * std::max(1, asciiAdvance_)) + scale(gutterWidth);
     const auto first = plainBody().left + viewportScroll_.x + pageUnit(std::max(1, asciiAdvance_)) + scale(gutterWidth);
     return std::max<int>(first, canvasWidth_ - scale(std::max(settings_.wrapPadding, settings_.wrapSnapOffset)));
 }
 
 int Editor::wrapColumns() const {
+    if (zoomWrapColumns_) return *zoomWrapColumns_;
     if (!wrapSnapped()) return storedWrapColumns();
     const auto width = wrapGuideEdge() - (plainBody().left + viewportScroll_.x) - scale(gutterWidth);
     return std::max(1, static_cast<int>(std::floor(width / (pageScale_ * std::max(1, asciiAdvance_)) + 1e-6)));
@@ -81,6 +106,10 @@ RECT Editor::wrapGrip() const {
 }
 
 void Editor::moveWrapGrip(POINT point) {
+    const auto selected = document_.selection();
+    const auto caret = selectionBackward_ ? selected.start : selected.end;
+    const auto anchor = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(caret);
+    const auto previousOverride = std::exchange(zoomWrapColumns_, std::nullopt);
     const auto x = point.x - wrapAnchor_;
     if (wrapGrabSnapped_) {
         const auto offset = std::max(settings_.wrapPadding, MulDiv(canvasWidth_ - x, 96, dpi_));
@@ -89,10 +118,13 @@ void Editor::moveWrapGrip(POINT point) {
     } else {
         const auto columns = std::clamp(static_cast<int>(std::lround((x - plainBody().left - scale(gutterWidth)) /
             (pageScale_ * std::max(1, asciiAdvance_)))), 1, 100000);
-        if (columns == storedWrapColumns()) return;
+        if (columns == storedWrapColumns() && !previousOverride) return;
         settings_.wrapColumns = columns;
     }
     layoutViewport();
+    synchronize(false);
+    const auto now = caretAt(caret);
+    scrollTo({viewportScroll_.x + now.x - anchor.x, viewportScroll_.y + now.y - anchor.y});
     wrapGrabSnapped_ = wrapSnapped();
     repaintGutter();
 }
@@ -255,42 +287,51 @@ void Editor::drawScrollbars(HDC dc) {
 }
 
 void Editor::drawScrollSelection(HDC dc, const Scrollbar& bar) const {
-    const auto selection = document_.selection();
-    if (!selection.length() || (drag_ && drag_->moved)) return;
-    const auto from = projection_.toDisplay(selection.start);
-    const auto through = projection_.toDisplay(selection.end - 1);
-    int start{}, end{};
-    if (settings_.paged) {
-        const auto first = pageAt(from);
-        const auto last = pageAt(through);
-        const auto bounds = [&](std::size_t page, std::size_t row) -> int {
-            return spread_.sheets[page].top + pageUnit(paperMargin) + pageUnit(static_cast<int>(row) * paperLine);
-        };
-        start = bounds(first, pages()[first].rowAt(from));
-        end = bounds(last, pages()[last].rowAt(through) + 1);
-        // Pages next to one another share vertical space on the scrollbar.
-        if (last > first) {
-            start = std::min(start, bounds(first + 1, 0));
-            const auto firstOnLastRow = last - last % spread_.columns;
-            for (auto page = std::max(first, firstOnLastRow); page < last; ++page)
-                end = std::max(end, bounds(page, pages()[page].rows.size()));
-            if (firstOnLastRow > first) {
-                const auto previous = firstOnLastRow - 1;
-                end = std::max(end, bounds(previous, pages()[previous].rows.size()));
+    if ((drag_ && drag_->moved) || placement_) return;
+    const auto draw = [&](Range selection, COLORREF ink, int lane, bool onlyOutside) {
+        if (!selection.length()) return;
+        const auto from = projection_.toDisplay(selection.start);
+        const auto through = projection_.toDisplay(selection.end - 1);
+        int start{}, end{};
+        if (settings_.paged) {
+            const auto first = pageAt(from);
+            const auto last = pageAt(through);
+            const auto bounds = [&](std::size_t page, std::size_t row) -> int {
+                return spread_.sheets[page].top + pageUnit(paperMargin) + pageUnit(static_cast<int>(row) * paperLine);
+            };
+            start = bounds(first, pages()[first].rowAt(from));
+            end = bounds(last, pages()[last].rowAt(through) + 1);
+            if (last > first) {
+                start = std::min(start, bounds(first + 1, 0));
+                const auto firstOnLastRow = last - last % spread_.columns;
+                for (auto page = std::max(first, firstOnLastRow); page < last; ++page)
+                    end = std::max(end, bounds(page, pages()[page].rows.size()));
+                if (firstOnLastRow > first) {
+                    const auto previous = firstOnLastRow - 1;
+                    end = std::max(end, bounds(previous, pages()[previous].rows.size()));
+                }
             }
+        } else {
+            start = plainTop() + pageUnit(static_cast<int>(plainLineAt(from)) * paperLine);
+            end = plainTop() + pageUnit(static_cast<int>(plainLineAt(through) + 1) * paperLine);
         }
-    } else {
-        start = plainTop() + pageUnit(static_cast<int>(plainLineAt(from)) * paperLine);
-        end = plainTop() + pageUnit(static_cast<int>(plainLineAt(through) + 1) * paperLine);
-    }
-    const int height = bar.track.bottom - bar.track.top;
-    const int extent = canvasHeight_ - canvasTop() + bar.limit;
-    const int thickness = std::min(height, scale(2));
-    const int top = bar.track.top + std::clamp(MulDiv(height, start - canvasTop(), extent), 0, height - thickness);
-    const int bottom = std::clamp(static_cast<int>(bar.track.top) + MulDiv(height, end - canvasTop(), extent),
-        top + thickness, static_cast<int>(bar.track.bottom));
-    const auto x = bar.track.left + scale(1);
-    fill(dc, {x, top, x + scale(2), bottom}, palette().selection);
+        if (onlyOutside && start >= viewportScroll_.y + canvasTop() && end <= viewportScroll_.y + canvasHeight_) return;
+        const int height = bar.track.bottom - bar.track.top;
+        const int extent = canvasHeight_ - canvasTop() + bar.limit;
+        const int thickness = std::min(height, scale(2));
+        const int top = bar.track.top + std::clamp(MulDiv(height, start - canvasTop(), extent), 0, height - thickness);
+        const int bottom = std::clamp(static_cast<int>(bar.track.top) + MulDiv(height, end - canvasTop(), extent),
+            top + thickness, static_cast<int>(bar.track.bottom));
+        const auto x = bar.track.left + scale(lane);
+        fill(dc, {x, top, x + scale(2), bottom}, ink);
+    };
+    for (const auto range : selectionRanges()) draw(range, palette().selection, 1, false);
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    ScreenToClient(workspace_, &pointer);
+    if (const auto handle = handleAt(pointer))
+        if (const auto section = document_.structure().sectionAt(handleKey(*handle)))
+            draw(*section, dark_ ? RGB(166, 154, 222) : RGB(103, 87, 166), 4, true);
 }
 
 } // namespace slate

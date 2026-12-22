@@ -485,12 +485,82 @@ void inlineClipboardAndMultiMove() {
 
 } // namespace
 
+void configurableHierarchyAndSplices() {
+    Document document;
+    StructureAnalysis rules;
+    document.setStructureAnalysis(rules);
+    document.reset(L"\n\n  TITLE\n    body\n \u00a0\t\nnext words\n\n\nLAST");
+    const auto& structure = document.structure();
+    require(structure.paragraphs.size() == 3, "Unicode whitespace-only lines delimit paragraphs");
+    const auto first = structure.scores.front();
+    require(first.weight == 8 && first.rawOrder == 8 && first.order == 8 && first.indentation == 2,
+        "Scoring combines adjusted blanks, shared indentation, heading factors and the first bonus");
+    require(structure.scores[1].order == 1 && structure.scores[2].order == 3,
+        "Ordinary and heading paragraphs have independent scores");
+    rules.capEnabled = true;
+    rules.cap = 3;
+    rules.orderSize = 2;
+    rules.multipliers[2] = 4;
+    document.setStructureAnalysis(rules);
+    require(structure.scores.front().rawOrder == 5 && structure.scores.front().order == 3,
+        "Raw order is divided before applying the optional functional cap");
+    require(!document.dirty(), "Changing analysis never edits the document");
+
+    document.reset(L"Alpha\n\n\nBeta\n\nGamma\n\nDelta");
+    const auto& blocks = document.structure().paragraphs;
+    const auto payload = document.fragments(std::vector{blocks[2]});
+    const auto before = document.previewSplice(payload, blocks[0].end, false, true, true);
+    const auto after = document.previewSplice(payload, blocks[1].start, false, true, true);
+    require(before && before->snapshot.text == L"Alpha\n\nGamma\n\n\nBeta\n\nDelta",
+        "Dropping before a strong separator leaves it with the following paragraph");
+    require(after && after->snapshot.text == L"Alpha\n\n\nGamma\n\nBeta\n\nDelta",
+        "Dropping after a strong separator assigns it to the moved paragraph");
+    const auto section = document.previewSplice(document.fragments(std::vector{blocks[1]}), blocks[3].end, true, true, true);
+    require(section && section->snapshot.text == L"Alpha\n\nGamma\n\nDelta\n\n\nBeta",
+        "A section carries its own preceding separator");
+    document.apply(before->snapshot);
+    require(document.editedParagraphs() == 0, "Reordering intact paragraphs does not count as editing their text");
+    document.replace({0, 1}, L"a", {});
+    require(document.editedParagraphs() == 1, "The edited count compares individual paragraphs to the last save");
+
+    document.reset(L"prefix one  tail\n\nother  two suffix\n\nrectangle");
+    const auto one = document.text().find(L"one");
+    const auto two = document.text().find(L"two");
+    const auto rect = document.text().find(L"rectangle");
+    const std::vector<ParagraphFragment> fragments{{{one, one + 5}, true, true},
+        {{two - 2, two + 3}, true, true}, {{rect, rect + 4}, false, false, 1}};
+    require(document.fragmentText(fragments, true, true) == L"one two\n\nrect",
+        "Partial fragments can merge with cleaned whitespace while rectangle groups stay separate");
+    require(document.fragmentText(fragments, false, true) == L"one  \n\n  two\n\nrect",
+        "Disabling combination keeps fragments separated");
+}
+
+void compactFoldLayout() {
+    const std::wstring source = L"one two three four five six seven eight nine ten";
+    const auto wrapped = wrapLines(source, logicalRows(source), 10);
+    std::vector<Range> rows;
+    for (const auto& row : wrapped) rows.push_back(row.source);
+    const auto compact = projectCompactFolds(source, {{0, source.size()}}, rows, true);
+    require(compact.folds.size() == 1, "Wrapping creates enough apparent rows for a fold");
+    const auto displayed = compactRows(rows, compact);
+    const auto& fold = compact.folds.front();
+    require(displayed.size() == 3 && segment(compact.text, fold.marker) == foldMarker &&
+        segment(compact.text, fold.info).find(L"lines") != std::wstring::npos,
+        "A fold preserves the opening and tail rows and tracks the clickable and informational text separately");
+    const auto last = rows.back().start;
+    require(compact.toSource(compact.toDisplay(last)) == last, "The visible last row maps back to the source");
+    require(projectCompactFolds(source, {{0, source.size()}}, logicalRows(source), true).folds.empty(),
+        "A fold stops qualifying once its apparent lines shrink to three or fewer");
+}
+
 int main() {
     try {
         structure();
         breakRuns();
         pagination();
         edits();
+        configurableHierarchyAndSplices();
+        compactFoldLayout();
         folds();
         foldedPrintLayout();
         reusePrintedRows();

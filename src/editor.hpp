@@ -40,7 +40,6 @@ inline constexpr UINT caretTimer = 4;
 inline constexpr UINT settingsTimer = 5;
 inline constexpr UINT selectionTimer = 6;
 inline constexpr UINT themeTimer = 7;
-inline constexpr UINT sectionClickTimer = 8;
 inline constexpr UINT statusTimer = 9;
 inline constexpr UINT textDragTimer = 10;
 inline constexpr UINT placementClipboardTimer = 11;
@@ -136,6 +135,12 @@ private:
     GridPoint rectangleCaret_{};
     std::vector<Range> rectangleBase_;
     std::vector<Range> rectangleRows_;
+    std::vector<Range> rectanglePieces_;
+    std::vector<std::vector<Range>> retainedRectangles_;
+    std::vector<ParagraphFragment> steppedFragments_;
+    std::optional<SectionKey> handleAnchor_;
+    bool handleAnchorHigher_{};
+    std::vector<Range> handleSequence_;
     std::vector<Offset> retainedRectangleBreaks_;
     std::optional<GridPoint> virtualCaret_;
     bool rectangleGrab_{};
@@ -148,6 +153,8 @@ private:
         ULONGLONG time;
     };
     std::optional<DoubleClick> paragraphDoubleClick_;
+    std::optional<int> zoomWrapColumns_;
+    Offset editedCountRevision_{}, editedCount_{};
     bool wrapGrab_{};
     bool wrapGrabSnapped_{};
     LONG wrapAnchor_{};
@@ -232,7 +239,6 @@ private:
     std::optional<ScrollGrab> scrollGrab_;
     std::vector<SectionKey> folded_;
     std::optional<SectionKey> sectionCycle_;
-    std::optional<SectionKey> pendingSectionClick_;
     Projection projection_;
     std::size_t projectionRevision_{};
     Projection otherProjection_;
@@ -258,9 +264,6 @@ private:
     Range countedSelection_;
     std::size_t countedRevision_{};
     Document::SelectionStats selectionStats_{};
-    std::size_t selectedPages_{};
-    std::size_t countedPageRevision_{};
-    Range countedPageSelection_;
     std::vector<Page> foldedPages_;
     const std::vector<Page>& pages() const { return projection_.folds.empty() ? printed_ : foldedPages_; }
     std::size_t activePage_{};
@@ -323,8 +326,13 @@ private:
         };
         bool moved{};
         bool higherHandle{};
+        bool altDown{};
+        WPARAM clickModifiers{};
         SectionKey section;
-        std::size_t from{};
+        Range originalSelection;
+        std::vector<Range> originalRanges;
+        std::vector<ParagraphFragment> pieces;
+        std::vector<Offset> dropOffsets;
         std::size_t destination{};
         std::size_t pendingDestination{};
         POINT origin{};
@@ -354,7 +362,7 @@ private:
         std::vector<POINT> targets;
         std::vector<RowMotion> rows;
         std::vector<std::size_t> paintOrder;
-        struct FloatingRow { std::size_t index; int y; };
+        struct FloatingRow { std::size_t index; int y; Range text; };
         std::vector<FloatingRow> floatingRows;
         std::optional<MovePreview> preview;
         Projection view;
@@ -475,6 +483,7 @@ private:
     static bool gridNavigationKey(UINT key);
     Offset gridOffset(GridPoint point) const;
     std::vector<Range> selectionRanges() const;
+    std::vector<ParagraphFragment> workflowFragments() const;
     bool hasSelection() const;
     void clearMultipleSelection();
     void setMultipleSelection(Range active);
@@ -551,6 +560,8 @@ private:
     void invalidateFolds();
     Projection makeProjection(std::wstring_view text, const std::vector<Range>& folds,
                               const std::vector<Page>* printed = nullptr) const;
+    std::vector<Range> apparentRows(std::wstring_view text, const std::vector<Page>* printed = nullptr) const;
+    std::optional<SectionKey> foldMarkerAt(POINT point) const;
     std::vector<Range> foldedSections() const;
     std::optional<SectionKey> foldedKey(const Projection::Fold& fold) const;
     std::optional<SectionKey> foldedKey(Range section) const;
@@ -560,9 +571,7 @@ private:
     struct Handle { std::size_t paragraph, page; bool higher; RECT icon; };
     SectionKey handleKey(const Handle& handle) const;
     void clearSectionCycle();
-    void cancelSectionClick();
-    void selectHandle(SectionKey key, bool higher);
-    void applySectionClick();
+    void selectHandle(SectionKey key, bool higher, bool ctrl = false, bool shift = false, bool alt = false);
     std::vector<Handle> visibleHandles() const;
     RECT handleHighlight(Range section, std::size_t page, bool higher) const;
     HeaderPart headerPart(POINT point) const;
@@ -616,7 +625,7 @@ private:
     RECT gutter(std::size_t page, bool higher) const;
     std::optional<Handle> handleAt(POINT point, const std::vector<Handle>& handles) const;
     std::optional<Handle> handleAt(POINT point) const;
-    void beginDrag(const Handle& handle, POINT point);
+    void beginDrag(const Handle& handle, POINT point, WPARAM buttons);
     void dragTo(POINT point);
     void startDragAnimation();
     void retargetDrag(std::size_t destination);
@@ -624,7 +633,7 @@ private:
     bool refreshDragModifiers();
     void completeDrag();
     struct CanvasRow { Range text; POINT origin; bool hyphen{}; };
-    std::vector<CanvasRow> canvasRows(const Projection& projection,
+    std::vector<CanvasRow> canvasRows(std::wstring_view source, const Projection& projection,
                                      const std::vector<Page>& pages, const Spread& spread) const;
     POINT rowPoint(const std::vector<CanvasRow>& rows, Offset offset) const;
     std::vector<Range> dragSections(const MovePreview* move) const;

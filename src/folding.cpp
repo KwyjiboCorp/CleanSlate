@@ -14,7 +14,7 @@ std::vector<Range> Editor::foldedSections() const {
 }
 
 std::optional<SectionKey> Editor::foldedKey(const Projection::Fold& fold) const {
-    return foldedKey(Range{fold.section, fold.source.end});
+    return foldedKey(Range{fold.section, fold.sectionEnd ? fold.sectionEnd : fold.source.end});
 }
 
 std::optional<SectionKey> Editor::foldedKey(Range section) const {
@@ -28,34 +28,22 @@ std::optional<SectionKey> Editor::foldedKey(Range section) const {
 Projection Editor::makeProjection(std::wstring_view text, const std::vector<Range>& folds,
                                  const std::vector<Page>* printed) const {
     if (folds.empty()) return {std::wstring(text), {}};
-    if (!settings_.paged) return projectFolds(text, folds, logicalRows(text));
+    return projectCompactFolds(text, folds, apparentRows(text, printed), settings_.workflow.hiddenInfo);
+}
+
+std::vector<Range> Editor::apparentRows(std::wstring_view text, const std::vector<Page>* printed) const {
+    if (!settings_.paged && !settings_.wrap) return logicalRows(text);
     std::vector<Range> rows;
-    const auto base = printed ? std::vector<Page>{} : makePages(text);
-    const auto& pages = printed ? *printed : base;
-    rows.reserve(pages.size() * linesPerPage);
-    for (const auto& page : pages) {
-        for (const auto& row : page.rows) rows.push_back(row.source);
+    if (settings_.paged) {
+        const auto temporary = printed ? std::vector<Page>{} : makePages(text);
+        const auto& pages = printed ? *printed : temporary;
+        rows.reserve(pages.size() * linesPerPage);
+        for (const auto& page : pages)
+            for (const auto& row : page.rows) rows.push_back(row.source);
+    } else {
+        for (const auto& row : wrapLines(text, logicalRows(text), wrapColumns())) rows.push_back(row.source);
     }
-    const auto dc = GetDC(workspace_);
-    const auto old = SelectObject(dc, measureFont_);
-    const int space = std::max(1, measureGlyph(dc, L" "));
-    int marker = space;
-    for (const auto unit : foldMarker) marker += measureGlyph(dc, std::wstring_view(&unit, 1));
-    const int room = paperWidth - 2 * paperMargin - marker;
-    auto projection = projectFolds(text, folds, rows, [&](Range row) {
-        int width = 0;
-        auto at = row.start;
-        while (at < row.end) {
-            const auto next = nextGlyph(text, at);
-            width += text[at] == L'\t' ? 4 * space - width % (4 * space) : measureGlyph(dc, text.substr(at, next - at));
-            if (width > room) break;
-            at = next;
-        }
-        return at;
-    });
-    SelectObject(dc, old);
-    ReleaseDC(workspace_, dc);
-    return projection;
+    return rows;
 }
 
 const std::vector<Page>& Editor::printedPages() {
@@ -69,7 +57,20 @@ const std::vector<Page>& Editor::printedPages() {
 void Editor::refreshProjection() {
     if (projectionRevision_ == document_.revision()) return;
     const auto* printed = settings_.paged ? &printedPages() : nullptr;
-    projection_ = makeProjection(document_.text(), foldedSections(), printed);
+    if (folded_.empty()) projection_ = {document_.text(), {}};
+    else {
+        const auto rows = apparentRows(document_.text(), printed);
+        std::erase_if(folded_, [&](SectionKey key) {
+            const auto section = document_.structure().sectionAt(key);
+            if (!section) return true;
+            const auto at = [&](Offset offset) {
+                return std::lower_bound(rows.begin(), rows.end(), offset,
+                    [](Range row, Offset start) { return row.start < start; });
+            };
+            return at(section->end) - at(section->start) <= 3;
+        });
+        projection_ = projectCompactFolds(document_.text(), foldedSections(), rows, settings_.workflow.hiddenInfo);
+    }
     if (printed && !projection_.folds.empty()) foldedPages_ = projectPages(*printed, projection_);
     if (!printed) updatePlainLayout();
     projectionRevision_ = document_.revision();
@@ -80,14 +81,30 @@ void Editor::invalidateFolds() {
 }
 
 bool Editor::canFold(Range section) const {
-    if (!settings_.paged) {
-        const auto line = std::min(document_.lineAt(section.start).line, document_.lines().size() - 1);
-        return document_.lines()[line].end < section.end;
-    }
-    const auto next = std::upper_bound(printed_.begin(), printed_.end(), section.start,
-        [](Offset source, const Page& page) { return source < page.source().start; });
-    const auto& page = next == printed_.begin() ? printed_.front() : *std::prev(next);
-    return page.rows[page.rowAt(section.start)].source.end < section.end;
+    const auto rows = apparentRows(document_.text(), settings_.paged ? &printed_ : nullptr);
+    const auto at = [&](Offset offset) {
+        return std::lower_bound(rows.begin(), rows.end(), offset,
+            [](Range row, Offset start) { return row.start < start; });
+    };
+    return at(section.end) - at(section.start) > 3;
+}
+
+std::optional<SectionKey> Editor::foldMarkerAt(POINT point) const {
+    if (projection_.folds.empty() || !textUnder(point) || drag_ || placement_) return {};
+    const auto page = settings_.paged ? pageUnder(point).value_or(0) : 0;
+    const auto body = settings_.paged ? pageBody(page) : plainBody();
+    const auto count = settings_.paged ? pages()[page].rows.size() : plain_.rows.size();
+    const auto index = lineAtY(point.y, body.top, count);
+    const auto row = settings_.paged ? pages()[page].rows[index].source : plain_.rows[index];
+    const auto next = std::lower_bound(projection_.folds.begin(), projection_.folds.end(), row.start,
+        [](const Projection::Fold& fold, Offset start) { return fold.marker.end <= start; });
+    if (next == projection_.folds.end() || next->marker.start < row.start || next->marker.end > row.end) return {};
+    const auto positions = textPositions(segment(projection_.text, row));
+    const auto top = body.top + pageUnit(static_cast<int>(index) * paperLine);
+    const auto x = point.x - body.left;
+    if (point.y < top || point.y >= body.top + pageUnit(static_cast<int>(index + 1) * paperLine) ||
+        x < positions[next->marker.start - row.start] || x >= positions[next->marker.end - row.start]) return {};
+    return foldedKey(*next);
 }
 
 void Editor::openFoldMenu(POINT point) {
@@ -95,7 +112,6 @@ void Editor::openFoldMenu(POINT point) {
     if (!handle || popup_ != Popup::none) return;
     const auto key = handleKey(*handle);
     if (!handle->higher || key != sectionCycle_) clearSectionCycle();
-    else cancelSectionClick();
     const auto section = *document_.structure().sectionAt(key);
     const bool folded = foldedKey(section).has_value();
     const auto brush = CreateSolidBrush(palette().chrome);

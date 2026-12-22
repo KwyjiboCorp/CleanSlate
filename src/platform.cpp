@@ -258,6 +258,29 @@ Settings Settings::load(const std::filesystem::path& path) {
         else if (name == L"HideStatusInCleanMode") settings.hideStatus = value == L"On";
         else if (name == L"CleanOnMaximize") settings.cleanOnMaximize = value != L"Off";
         else if (name == L"DefaultCleanMode") settings.defaultClean = value == L"On";
+        else if (name == L"CombinePartialParagraphs") settings.workflow.combinePartial = value != L"Off";
+        else if (name == L"SmartInlineMerger") settings.workflow.smartMerge = value != L"Off";
+        else if (name == L"HiddenSectionInfo") settings.workflow.hiddenInfo = value == L"On";
+        else if (name == L"EditedParagraphs") settings.workflow.changedParagraphs = value == L"On";
+        else if (name == L"AnalysisPreset") settings.analysisPreset = static_cast<unsigned>(std::clamp(std::wcstol(value.c_str(), nullptr, 10), 0L, 3L));
+        else if (name == L"StructureAnalysis" || name == L"CustomAnalysis") {
+            std::wistringstream data(value);
+            auto& rules = name == L"StructureAnalysis" ? settings.analysis : settings.customAnalysis;
+            StructureAnalysis parsed;
+            if (data >> parsed.uppercasePercent >> parsed.shortWords >> parsed.firstBonus >> parsed.orderSize >>
+                parsed.cap >> parsed.capEnabled) {
+                for (std::size_t n = 0; n < structureFactorCount; ++n) data >> parsed.enabled[n] >> parsed.multipliers[n];
+                if (data) {
+                    parsed.uppercasePercent = std::min(parsed.uppercasePercent, 100u);
+                    parsed.shortWords = std::clamp(parsed.shortWords, 1u, 1000u);
+                    parsed.firstBonus = std::min(parsed.firstBonus, 1000u);
+                    parsed.orderSize = std::clamp(parsed.orderSize, 1u, 1000u);
+                    parsed.cap = std::clamp(parsed.cap, 1u, 1000u);
+                    for (auto& factor : parsed.multipliers) factor = std::clamp(factor, 1u, 1000u);
+                    rules = parsed;
+                }
+            }
+        }
         else if (name == L"Zoom" || name == L"WrapColumns" || name == L"Margin" || name == L"PagePadding" || name == L"InterfaceFadeRadius" ||
                  name == L"ChromeHideDelayMs" || name == L"ChromeFadeMs" || name == L"ChromeOpacityPercent" ||
                  name == L"WrapPadding" || name == L"WrapSnapOffset" || name == L"BusyCursorSize" ||
@@ -285,7 +308,8 @@ Settings Settings::load(const std::filesystem::path& path) {
         else {
             const auto count = std::find(selectionKeys.begin(), selectionKeys.end(), name);
             if (count != selectionKeys.end()) {
-                settings.selectionCounts[count - selectionKeys.begin()] = value != L"Off";
+                settings.selectionCounts[count - selectionKeys.begin()] = value == L"Off" ? CountVisibility::hidden :
+                    value == L"Always" ? CountVisibility::always : CountVisibility::selection;
                 continue;
             }
             for (std::size_t i = 0; i < commands.size(); ++i) {
@@ -326,8 +350,27 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (chromeFadeMs != 310) changes += L"ChromeFadeMs=" + std::to_wstring(chromeFadeMs) + L"\r\n";
     if (chromeOpacityPercent != 80) changes += L"ChromeOpacityPercent=" + std::to_wstring(chromeOpacityPercent) + L"\r\n";
     for (std::size_t i = 0; i < selectionKeys.size(); ++i) {
-        if (!selectionCounts[i]) changes += std::wstring(selectionKeys[i]) + L"=Off\r\n";
+        if (selectionCounts[i] == defaultCounts[i]) continue;
+        const auto value = selectionCounts[i] == CountVisibility::hidden ? L"Off" :
+            selectionCounts[i] == CountVisibility::always ? L"Always" : L"Selection";
+        changes += std::wstring(selectionKeys[i]) + L"=" + value + L"\r\n";
     }
+    if (!workflow.combinePartial) changes += L"CombinePartialParagraphs=Off\r\n";
+    if (!workflow.smartMerge) changes += L"SmartInlineMerger=Off\r\n";
+    if (workflow.hiddenInfo) changes += L"HiddenSectionInfo=On\r\n";
+    if (workflow.changedParagraphs) changes += L"EditedParagraphs=On\r\n";
+    if (analysisPreset) changes += L"AnalysisPreset=" + std::to_wstring(analysisPreset) + L"\r\n";
+    const auto saveAnalysis = [&](const wchar_t* name, const StructureAnalysis& rules) {
+        if (rules == StructureAnalysis{}) return;
+        std::wostringstream line;
+        line << name << L'=' << rules.uppercasePercent << L' ' << rules.shortWords << L' ' << rules.firstBonus <<
+            L' ' << rules.orderSize << L' ' << rules.cap << L' ' << rules.capEnabled;
+        for (std::size_t n = 0; n < structureFactorCount; ++n)
+            line << L' ' << rules.enabled[n] << L' ' << rules.multipliers[n];
+        changes += line.str() + L"\r\n";
+    };
+    saveAnalysis(L"StructureAnalysis", analysis);
+    saveAnalysis(L"CustomAnalysis", customAnalysis);
     const Settings defaults;
     const auto busyValue = [&](const wchar_t* name, int current, int fallback) {
         if (current != fallback) changes += std::wstring(name) + L"=" + std::to_wstring(current) + L"\r\n";

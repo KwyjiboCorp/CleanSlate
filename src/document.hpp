@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <optional>
@@ -32,10 +33,38 @@ struct SectionKey {
     friend bool operator==(const SectionKey&, const SectionKey&) = default;
 };
 
+enum class StructureFactor { blanks, indentation, uppercase, shortLine, firstParagraph, count };
+inline constexpr auto structureFactorCount = static_cast<std::size_t>(StructureFactor::count);
+
+struct StructureAnalysis {
+    std::array<bool, structureFactorCount> enabled{true, true, true, true, true};
+    std::array<unsigned, structureFactorCount> multipliers{1, 1, 1, 1, 1};
+    unsigned uppercasePercent{66};
+    unsigned shortWords{8};
+    unsigned firstBonus{3};
+    unsigned orderSize{1};
+    unsigned cap{5};
+    bool capEnabled{};
+    friend bool operator==(const StructureAnalysis&, const StructureAnalysis&) = default;
+};
+
+struct ParagraphScore {
+    Offset weight{}, rawOrder{}, order{}, indentation{};
+};
+
+struct ParagraphFragment {
+    Range source;
+    bool startsInside{}, endsInside{};
+    std::size_t rectangle{};
+};
+
 struct Structure {
     Range content;
     std::vector<Range> paragraphs;
     std::vector<Boundary> boundaries;
+    std::vector<ParagraphScore> scores;
+    [[nodiscard]] Offset paragraphIndent(Offset start) const;
+    [[nodiscard]] const std::vector<Offset>& levels() const { return collectionLevels_; }
 
     // Level 1 contains paragraphs. Stronger breaks end every lower level.
     [[nodiscard]] std::vector<Range> groups(std::size_t level) const;
@@ -73,6 +102,7 @@ struct MovePreview {
     std::vector<Relocation> relocations;
     std::size_t level{};
     bool keepStrongerBoundaries{};
+    bool repaginate{};
     std::vector<Range> slots;
     std::vector<Range> selectionRanges;
     [[nodiscard]] Offset map(Offset source) const;
@@ -98,6 +128,15 @@ public:
     void reset(std::wstring text = {});
     void select(Range range);
     void markSaved();
+    void setStructureAnalysis(const StructureAnalysis& rules);
+    [[nodiscard]] std::size_t editedParagraphs() const;
+    [[nodiscard]] SelectionStats stats(Range range) const;
+    [[nodiscard]] std::vector<ParagraphFragment> fragments(std::span<const Range> ranges,
+        std::span<const Range> rectangular = {}) const;
+    [[nodiscard]] std::wstring fragmentText(std::span<const ParagraphFragment> pieces, bool combine, bool smart) const;
+    [[nodiscard]] std::optional<MovePreview> previewSplice(std::span<const ParagraphFragment> pieces,
+        Offset target, bool carrySeparator, bool combine, bool smart, bool joinPrevious = false,
+        bool joinNext = false) const;
     void replace(Range span, std::wstring_view inserted, Range selection, bool mergeUndo = false);
     void apply(Snapshot next, bool mergeUndo = false);
     bool undo();
@@ -111,6 +150,8 @@ public:
 private:
     Snapshot current_;
     std::wstring saved_;
+    std::vector<Range> savedParagraphs_;
+    std::optional<StructureAnalysis> analysis_;
     Structure structure_;
     std::vector<Range> lines_;
     std::size_t revision_{};
@@ -126,6 +167,7 @@ private:
 };
 
 [[nodiscard]] std::size_t groupAt(const std::vector<Range>& groups, Offset offset);
+[[nodiscard]] bool trivialCharacter(wchar_t unit);
 [[nodiscard]] std::wstring normalize(std::wstring_view text);
 [[nodiscard]] std::wstring_view segment(std::wstring_view text, Range span);
 
@@ -154,6 +196,8 @@ struct Projection {
         Range source;
         Range display;
         Offset section;
+        Range marker, info, secondRow, lastRow;
+        Offset sectionEnd{};
     };
     std::wstring text;
     std::vector<Fold> folds;
@@ -164,6 +208,9 @@ struct Projection {
 [[nodiscard]] Projection projectFolds(std::wstring_view text, std::vector<Range> sections,
                                       const std::vector<Range>& rows,
                                       const std::function<Offset(Range)>& fitInline = {});
+[[nodiscard]] Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sections,
+                                             const std::vector<Range>& rows, bool additionalInfo);
+[[nodiscard]] std::vector<Range> compactRows(std::span<const Range> rows, const Projection& projection);
 struct Page {
     std::vector<Row> rows;
     std::wstring display;

@@ -4,8 +4,8 @@
 IDI_CLEANSLATE ICON "CleanSlate.ico"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,5,5,0
-PRODUCTVERSION 0,5,5,0
+FILEVERSION 0,6,0,0
+PRODUCTVERSION 0,6,0,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.5.5"
+            VALUE "FileVersion", "0.6.0"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.5.5"
+            VALUE "ProductVersion", "0.6.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -28,11 +28,12 @@ BEGIN
     END
 END
 
-IDD_SETTINGS DIALOGEX 0, 0, 394, 362
+IDD_SETTINGS DIALOGEX 0, 0, 394, 384
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "CleanSlate Settings"
 FONT 9, "Segoe UI"
 BEGIN
+    CONTROL "", IDC_SETTINGS_TAB, "SysTabControl32", WS_TABSTOP | WS_CLIPSIBLINGS, 0, 0, 394, 20
     GROUPBOX "Appearance", -1, 7, 7, 181, 128
     LTEXT "Clean mode animation", -1, 15, 21, 86, 12
     COMBOBOX IDC_HEADER, 100, 19, 80, 63, CBS_DROPDOWNLIST | WS_TABSTOP
@@ -58,12 +59,13 @@ BEGIN
     AUTOCHECKBOX "Wrap lines in Plain view", IDC_WRAP, 15, 266, 166, 12
     LTEXT "Wrap guide right padding (0-96)", -1, 15, 282, 127, 12
     EDITTEXT IDC_WRAP_PADDING, 142, 279, 38, 13, ES_NUMBER | WS_TABSTOP
-    GROUPBOX "Selection counts in status bar", -1, 7, 305, 181, 40
-    AUTOCHECKBOX "Characters", IDC_COUNT_CHARACTERS, 15, 316, 55, 12
-    AUTOCHECKBOX "Words", IDC_COUNT_WORDS, 75, 316, 46, 12
-    AUTOCHECKBOX "Lines", IDC_COUNT_LINES, 128, 316, 46, 12
-    AUTOCHECKBOX "Paragraphs", IDC_COUNT_PARAGRAPHS, 15, 330, 57, 12
-    AUTOCHECKBOX "Pages", IDC_COUNT_PAGES, 75, 330, 46, 12
+    GROUPBOX "Status bar counts", -1, 7, 305, 181, 54
+    AUTO3STATE "Characters", IDC_COUNT_CHARACTERS, 15, 316, 55, 12
+    AUTO3STATE "Words", IDC_COUNT_WORDS, 75, 316, 46, 12
+    AUTO3STATE "Lines", IDC_COUNT_LINES, 128, 316, 46, 12
+    AUTO3STATE "Paragraphs", IDC_COUNT_PARAGRAPHS, 15, 330, 57, 12
+    AUTO3STATE "Pages", IDC_COUNT_PAGES, 75, 330, 46, 12
+    LTEXT "Checked always, shaded selection only", -1, 15, 344, 163, 11
     GROUPBOX "Keyboard shortcuts", -1, 197, 7, 190, 262
     LTEXT "Use Ctrl, Alt, and Shift. Leave a field blank to disable its shortcut.", -1, 205, 20, 174, 24
     PUSHBUTTON "Reset shortcuts", IDC_RESET_KEYS, 205, 247, 74, 14
@@ -76,8 +78,37 @@ BEGIN
     EDITTEXT IDC_BUSY_X, 350, 279, 29, 13, ES_AUTOHSCROLL | WS_TABSTOP
     LTEXT "Y offset", -1, 316, 304, 32, 12
     EDITTEXT IDC_BUSY_Y, 350, 301, 29, 13, ES_AUTOHSCROLL | WS_TABSTOP
-    DEFPUSHBUTTON "Save", IDOK, 278, 330, 51, 14
-    PUSHBUTTON "Cancel", IDCANCEL, 335, 330, 51, 14
+    GROUPBOX "Structure analysis", 1300, 7, 7, 380, 205
+    LTEXT "Preset", 1301, 16, 23, 55, 11
+    COMBOBOX IDC_ANALYSIS_PRESET, 80, 20, 140, 70, CBS_DROPDOWNLIST | WS_TABSTOP
+    LTEXT "Multiplier", 1302, 159, 45, 54, 11
+    AUTOCHECKBOX "Preceding empty lines", 1031, 16, 60, 137, 12
+    EDITTEXT 1036, 166, 59, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Common indentation", 1032, 16, 80, 137, 12
+    EDITTEXT 1037, 166, 79, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Uppercase opening line", 1033, 16, 100, 137, 12
+    EDITTEXT 1038, 166, 99, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Short opening line", 1034, 16, 120, 137, 12
+    EDITTEXT 1039, 166, 119, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "First paragraph bonus", 1035, 16, 140, 137, 12
+    EDITTEXT 1040, 166, 139, 35, 13, ES_NUMBER | WS_TABSTOP
+    LTEXT "Uppercase threshold (%)", 1303, 220, 101, 109, 11
+    EDITTEXT IDC_UPPERCASE_PERCENT, 337, 99, 37, 13, ES_NUMBER | WS_TABSTOP
+    LTEXT "Word limit", 1304, 220, 121, 109, 11
+    EDITTEXT IDC_SHORT_WORDS, 337, 119, 37, 13, ES_NUMBER | WS_TABSTOP
+    LTEXT "Bonus points", 1305, 220, 141, 109, 11
+    EDITTEXT IDC_FIRST_BONUS, 337, 139, 37, 13, ES_NUMBER | WS_TABSTOP
+    LTEXT "Hierarchy order size", 1306, 16, 168, 139, 11
+    EDITTEXT IDC_ORDER_SIZE, 166, 166, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Cap functional order", IDC_CAP_ENABLED, 220, 167, 107, 12
+    EDITTEXT IDC_ORDER_CAP, 337, 166, 37, 13, ES_NUMBER | WS_TABSTOP
+    GROUPBOX "Workflow", 1307, 7, 219, 380, 83
+    AUTOCHECKBOX "Combine partial paragraphs", IDC_COMBINE_PARTIAL, 16, 235, 169, 12
+    AUTOCHECKBOX "Smart in-line merger", IDC_SMART_MERGE, 16, 255, 169, 12
+    AUTOCHECKBOX "Additional info for hidden sections", IDC_HIDDEN_INFO, 193, 235, 179, 12
+    AUTOCHECKBOX "Show edited paragraph count", IDC_EDITED_PARAGRAPHS, 193, 255, 179, 12
+    DEFPUSHBUTTON "Save", IDOK, 278, 352, 51, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 335, 352, 51, 14
 END
 
 IDD_STRUCTURE DIALOGEX 0, 0, 246, 78

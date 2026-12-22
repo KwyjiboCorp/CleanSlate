@@ -278,48 +278,25 @@ void Editor::stepZoom(int steps, std::optional<POINT> pointer) {
     changeZoom(zoom, true, pointer);
 }
 
-void Editor::changeZoom(int zoom, bool persist, std::optional<POINT> pointer) {
+void Editor::changeZoom(int zoom, bool persist, std::optional<POINT>) {
     zoom = std::clamp(zoom, minimumZoom, maximumZoom);
     if (zoom == settings_.zoom) return;
     captureSelection();
     const auto selection = document_.selection();
-    auto source = selectionBackward_ ? selection.start : selection.end;
-    const auto oldScale = pageScale_;
-    std::optional<std::size_t> sheet;
-    if (settings_.paged && pointer) sheet = pageUnder(*pointer);
-    POINT offset{};
-    if (sheet) {
-        const auto bounds = pageRect(*sheet);
-        offset = {pointer->x - bounds.left, pointer->y - bounds.top};
-    } else if (pointer && !settings_.paged) {
-        if (textUnder(*pointer)) {
-            source = offsetAt(*pointer, 0).offset;
-            const auto before = caretAt(source);
-            offset = {pointer->x - before.x, pointer->y - before.y};
-        } else pointer.reset();
-    } else {
-        pointer.reset();
-    }
-
-    const auto preferredPage = settings_.paged ? std::optional{activePage_} : std::nullopt;
-    POINT anchor = pointer ? *pointer : caretAt(source, preferredPage);
-    if (!pointer) {
-        anchor.x = std::clamp<LONG>(anchor.x, scale(12), std::max(scale(12), canvasWidth_ - scale(18)));
-        const auto top = canvasTop() + scale(6);
-        anchor.y = std::clamp<LONG>(anchor.y, top, std::max(top, canvasHeight_ - plainLine_));
-    }
+    const auto source = selectionBackward_ ? selection.start : selection.end;
+    const auto page = settings_.paged ? std::optional{activePage_} : std::nullopt;
+    const auto virtualPosition = virtualCaret_;
+    const auto anchor = virtualPosition ? gridScreen(*virtualPosition) : caretAt(source, page);
+    if (!settings_.paged && settings_.wrap) zoomWrapColumns_ = wrapColumns();
     settings_.zoom = zoom;
     verticalGoal_.reset();
     layoutWorkspace();
-    auto point = caretAt(source, preferredPage);
-    if (sheet) {
-        const auto bounds = pageRect(*sheet);
-        point = {bounds.left, bounds.top};
+    if (virtualPosition) {
+        virtualCaret_ = virtualPosition;
+        layoutViewport();
     }
-    const auto ratio = pageScale_ / oldScale;
-    const auto scroll = scrollPosition();
-    scrollTo({scroll.x + point.x + std::lround(offset.x * ratio) - anchor.x,
-              scroll.y + point.y + std::lround(offset.y * ratio) - anchor.y});
+    const auto point = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(source, page);
+    scrollTo({viewportScroll_.x + point.x - anchor.x, viewportScroll_.y + point.y - anchor.y});
     InvalidateRect(status_, nullptr, FALSE);
     if (persist) {
         settingsPending_ = true;
@@ -363,40 +340,73 @@ void Editor::renderStatus() {
     const auto caret = selectionBackward_ ? range.start : range.end;
     const auto [line, column] = document_.lineAt(caret);
     auto position = L"Ln " + std::to_wstring(line + 1) + L", Col " + std::to_wstring(column + 1);
-    const auto level = sectionCycle_ ? L"Level " + std::to_wstring(document_.structure().sectionOrder(*sectionCycle_)) : std::wstring{};
+    const auto level = sectionCycle_ ? L"Order " + std::to_wstring(document_.structure().sectionOrder(*sectionCycle_)) : std::wstring{};
     if (!level.empty()) position += L"     " + level;
     std::wstring counts, compact;
-    if (range.length() && std::any_of(settings_.selectionCounts.begin(), settings_.selectionCounts.end(), [](bool enabled) { return enabled; })) {
-        if (countedRevision_ != document_.revision() || countedSelection_ != range) {
-            selectionStats_ = document_.selectionStats();
-            countedRevision_ = document_.revision();
-            countedSelection_ = range;
-        }
-        const auto add = [&](SelectionCount kind, std::size_t n, const wchar_t* name, const wchar_t* shortName) {
-            if (!settings_.selectionCounts[static_cast<std::size_t>(kind)]) return;
-            if (!counts.empty()) { counts += L"   "; compact += L"  "; }
-            const auto number = std::to_wstring(n);
-            counts += number + L" " + name;
-            if (n != 1) counts += L"s";
-            compact += number + shortName;
-        };
-        add(SelectionCount::characters, selectionStats_.characters, L"character", L" ch");
-        add(SelectionCount::words, selectionStats_.words, L"word", L" w");
-        add(SelectionCount::lines, selectionStats_.lines, L"line", L" ln");
-        add(SelectionCount::paragraphs, selectionStats_.paragraphs, L"paragraph", L" ¶");
-        if (settings_.selectionCounts[static_cast<std::size_t>(SelectionCount::pages)]) {
-            if (countedPageRevision_ != document_.revision() || countedPageSelection_ != range) {
-                selectedPages_ = pagesTouched(printedPages(), range);
-                countedPageRevision_ = document_.revision();
-                countedPageSelection_ = range;
+    const auto chosen = hasSelection();
+    const auto countedRange = chosen ? range : Range{0, document_.text().size()};
+    const auto visible = [&](SelectionCount kind) {
+        const auto mode = settings_.selectionCounts[static_cast<std::size_t>(kind)];
+        return mode == CountVisibility::always || (chosen && mode == CountVisibility::selection);
+    };
+    const auto add = [&](std::size_t n, const wchar_t* name, const wchar_t* shortName, bool edited = false) {
+        if (!counts.empty()) { counts += L"   "; compact += L"  "; }
+        const auto number = std::to_wstring(n);
+        counts += number + L" " + name;
+        if (n != 1) counts += L"s";
+        compact += number + shortName;
+        if (edited) { counts += L"*"; compact += L"*"; }
+    };
+    if (visible(SelectionCount::characters) || visible(SelectionCount::words) ||
+        visible(SelectionCount::lines) || (chosen && visible(SelectionCount::paragraphs))) {
+        if (countedRevision_ != document_.revision() || countedSelection_ != countedRange || !selectedRanges_.empty()) {
+            selectionStats_ = {};
+            const auto ranges = selectedRanges_.empty() ? std::vector{countedRange} : mergeRanges(selectedRanges_);
+            std::vector<Range> lines, paragraphs;
+            for (const auto span : ranges) {
+                if (!span.length()) continue;
+                const auto stats = document_.stats(span);
+                selectionStats_.characters += stats.characters;
+                selectionStats_.words += stats.words;
+                lines.push_back({document_.lineAt(span.start).line, document_.lineAt(span.end - 1).line + 1});
+                const auto& blocks = document_.structure().paragraphs;
+                const auto first = std::lower_bound(blocks.begin(), blocks.end(), span.start,
+                    [](Range part, Offset start) { return part.end <= start; });
+                const auto end = std::lower_bound(first, blocks.end(), span.end,
+                    [](Range part, Offset start) { return part.start < start; });
+                paragraphs.push_back({static_cast<Offset>(first - blocks.begin()), static_cast<Offset>(end - blocks.begin())});
             }
-            add(SelectionCount::pages, selectedPages_, L"page", L" pg");
+            for (const auto line : mergeRanges(std::move(lines))) selectionStats_.lines += line.length();
+            for (const auto para : mergeRanges(std::move(paragraphs))) selectionStats_.paragraphs += para.length();
+            countedRevision_ = selectedRanges_.empty() ? document_.revision() : 0;
+            countedSelection_ = countedRange;
         }
-        position += L"     " + counts;
-    } else if (!range.length()) {
-        const auto count = document_.structure().paragraphs.size();
-        if (count) position += L"     " + std::to_wstring(count) + (count == 1 ? L" paragraph" : L" paragraphs");
     }
+    if (visible(SelectionCount::characters)) add(selectionStats_.characters, L"character", L" ch");
+    if (visible(SelectionCount::words)) add(selectionStats_.words, L"word", L" w");
+    if (visible(SelectionCount::lines)) add(chosen ? selectionStats_.lines : document_.lines().size(), L"line", L" ln");
+    if (visible(SelectionCount::paragraphs))
+        add(chosen ? selectionStats_.paragraphs : document_.structure().paragraphs.size(), L"paragraph", L" ¶");
+    if (visible(SelectionCount::pages)) {
+        const auto& pages = printedPages();
+        if (!chosen) add(pages.size(), L"page", L" pg");
+        else {
+            std::vector<Range> ranges;
+            for (const auto span : selectionRanges())
+                if (span.length()) ranges.push_back({pageIndexAt(pages, span.start), pageIndexAt(pages, span.end - 1) + 1});
+            Offset count = 0;
+            for (auto part : mergeRanges(std::move(ranges))) count += part.length();
+            add(count, L"page", L" pg");
+        }
+    }
+    if (settings_.workflow.changedParagraphs) {
+        if (editedCountRevision_ != document_.revision()) {
+            editedCount_ = document_.editedParagraphs();
+            editedCountRevision_ = document_.revision();
+        }
+        add(document_.dirty() ? editedCount_ : 0, L"paragraph", L" ¶", true);
+    }
+    if (!counts.empty()) position += L"     " + counts;
     const auto button = statusButton();
     const auto track = zoomTrack();
     const auto reset = zoomReset();
@@ -636,13 +646,18 @@ void Editor::openWrapMenu(POINT point) {
 }
 
 void Editor::applyWrapCommand(UINT command) {
+    const auto selection = document_.selection();
+    const auto source = selectionBackward_ ? selection.start : selection.end;
+    const auto anchor = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(source);
+    zoomWrapColumns_.reset();
     if (command == wrapToggle) settings_.wrap = !settings_.wrap;
     else settings_.wrapSnap = static_cast<WrapSnap>(command - wrapAdjust);
     virtualCaret_.reset();
     activeRow_.reset();
-    updatePlainLayout();
-    layoutViewport();
+    invalidateFolds();
     synchronize(false);
+    const auto point = caretAt(source);
+    scrollTo({viewportScroll_.x + point.x - anchor.x, viewportScroll_.y + point.y - anchor.y});
     saveSettings();
     SetFocus(edit_);
 }

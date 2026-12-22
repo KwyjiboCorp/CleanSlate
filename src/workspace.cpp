@@ -72,12 +72,17 @@ void Editor::updateFonts() {
 void Editor::layoutWorkspace() {
     RECT rect{};
     GetClientRect(workspace_, &rect);
+    if (workspaceWidth_ != rect.right) zoomWrapColumns_.reset();
     workspaceWidth_ = rect.right;
     workspaceHeight_ = rect.bottom;
     pageScale_ = (dpi_ / 96.0) * settings_.zoom / 100.0;
+    const auto previousFoldCount = folded_.size();
+    const auto previousColumns = plain_.columns;
     refreshProjection();
     updateFonts();
     layoutViewport();
+    if (edit_ && (folded_.size() != previousFoldCount || (!folded_.empty() && plain_.columns != previousColumns)))
+        synchronize(false);
     positionComposition();
     repaintGutter();
 }
@@ -96,7 +101,11 @@ void Editor::layoutViewport() {
         } else if (settings_.wrap && plain_.columns != wrapColumns()) {
             virtualCaret_.reset();
             activeRow_.reset();
-            updatePlainLayout();
+            if (folded_.empty()) updatePlainLayout();
+            else {
+                invalidateFolds();
+                refreshProjection();
+            }
         }
         if (placement_) {
             updatePlacementLayout();
@@ -548,6 +557,16 @@ bool Editor::pageKey(UINT key, unsigned mods) {
             else if (key == VK_LEFT && caret && current.column)
                 target = gridAt(previousGlyph(text, caret));
         }
+        if (!(mods & control) && key == VK_LEFT && !current.column && current.line) {
+            const auto previous = current.line - 1;
+            target = {previous, previous < gridRowCount() ?
+                gridColumns(segment(projection_.text, gridRow(previous).text)) : 0};
+        }
+        if (!(mods & control) && key == VK_RIGHT && (settings_.paged || settings_.wrap)) {
+            const auto limit = settings_.paged ? (paperWidth - 2 * paperMargin) / std::max(1, asciiAdvance_) : wrapColumns();
+            if (current.column >= static_cast<Offset>(std::max(1, limit)) && current.line < gridRowCount() + 999)
+                target = {current.line + 1, 0};
+        }
         moveOverwriteCaret(target);
         return true;
     }
@@ -699,6 +718,10 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         cancelPlacementClipboard();
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placementPress(point)) return 0;
+        if (const auto fold = foldMarkerAt(point)) {
+            toggleFoldAt(*fold);
+            return 0;
+        }
         const auto wrap = wrapGrip();
         if (PtInRect(&wrap, point)) {
             wrapGrab_ = true;
@@ -716,8 +739,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         if (scrollPress(point)) return 0;
         if (const auto handle = handleAt(point)) {
-            clearMultipleSelection();
-            beginDrag(*handle, point);
+            beginDrag(*handle, point, wParam);
         } else if ((GetKeyState(VK_MENU) & 0x8000) || !selectParagraphOnThirdClick(point)) {
             if ((wParam & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000) ||
                 (GetKeyState(VK_MENU) & 0x8000) || !beginTextDrag(point)) clickPage(point, wParam);
@@ -727,14 +749,13 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_LBUTTONDBLCLK: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placementPress(point)) return 0;
-        if (GetKeyState(VK_MENU) & 0x8000) { clickPage(point, wParam); return 0; }
-        if (const auto i = handleAt(point)) {
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (const auto handle = handleAt(point)) {
             if (drag_) finishDrag(false);
-            const auto key = handleKey(*i);
-            if (!i->higher || key != sectionCycle_) clearSectionCycle();
-            else cancelSectionClick();
-            toggleFoldAt(key);
+            if (alt || (wParam & (MK_CONTROL | MK_SHIFT))) beginDrag(*handle, point, wParam);
+            else toggleFoldAt(handleKey(*handle));
         } else {
+            if (alt) { clickPage(point, wParam); return 0; }
             if (const auto page = textUnder(point)) {
                 const auto& text = document_.text();
                 const auto offset = offsetAt(point, *page).offset;
@@ -871,7 +892,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const auto body = settings_.paged ? pageBody(*page) : plainBody();
                 textArea = PtInRect(&body, point);
             }
-            SetCursor(LoadCursorW(nullptr, drag_ || handleAt(point) ? IDC_HAND : textArea ? IDC_IBEAM : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, drag_ || handleAt(point) || foldMarkerAt(point) ? IDC_HAND : textArea ? IDC_IBEAM : IDC_ARROW));
             return TRUE;
         }
         break;
@@ -891,47 +912,77 @@ SectionKey Editor::handleKey(const Handle& handle) const {
     return document_.structure().sectionHandle(handle.paragraph).value_or(SectionKey{start, 1});
 }
 
-void Editor::cancelSectionClick() {
-    if (!pendingSectionClick_) return;
-    pendingSectionClick_.reset();
-    KillTimer(window_, sectionClickTimer);
-}
-
 void Editor::clearSectionCycle() {
-    cancelSectionClick();
     if (sectionCycle_) {
         sectionCycle_.reset();
         InvalidateRect(status_, nullptr, FALSE);
     }
 }
 
-void Editor::selectHandle(SectionKey key, bool higher) {
-    if (higher && key == sectionCycle_) {
-        // Delay only repeated clicks so a double-click leaves the current order intact.
-        pendingSectionClick_ = key;
-        SetTimer(window_, sectionClickTimer, GetDoubleClickTime() + 1, nullptr);
-        return;
+void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bool alt) {
+    const auto& structure = document_.structure();
+    const auto scope = [&](SectionKey selected, bool includingBlanks) {
+        auto body = structure.sectionAt(selected);
+        if (body && includingBlanks) {
+            const auto first = groupAt(structure.paragraphs, body->start);
+            body->start = first ? structure.paragraphs[first - 1].end : 0;
+        }
+        return body;
+    };
+    const auto section = scope(key, higher);
+    if (!section) return;
+    auto ranges = selectionRanges();
+    const auto previousAnchor = handleAnchor_;
+    const bool repeat = previousAnchor == key && !ctrl && !shift && !handleSequence_.empty();
+    if (shift && previousAnchor) {
+        const auto anchor = scope(*previousAnchor, handleAnchorHigher_).value_or(*section);
+        ranges = {{std::min(anchor.start, section->start), std::max(anchor.end, section->end)}};
+        handleSequence_.clear();
+    } else if (ctrl) {
+        const bool remove = std::any_of(ranges.begin(), ranges.end(), [&](Range range) {
+            return range.start <= section->start && section->end <= range.end;
+        });
+        std::vector<Range> next;
+        for (const auto range : ranges) {
+            if (!remove || range.end <= section->start || section->end <= range.start) next.push_back(range);
+            else {
+                if (range.start < section->start) next.push_back({range.start, section->start});
+                if (section->end < range.end) next.push_back({section->end, range.end});
+            }
+        }
+        if (!remove) next.push_back(*section);
+        ranges = mergeRanges(std::move(next));
+        handleSequence_.clear();
+    } else if (repeat) {
+        if (alt) handleSequence_.pop_back();
+        else {
+            const auto next = groupAt(structure.paragraphs, handleSequence_.back().end - 1) + 1;
+            if (next < structure.paragraphs.size())
+                if (auto part = scope({structure.paragraphs[next].start, key.level}, higher)) handleSequence_.push_back(*part);
+        }
+        ranges = handleSequence_;
+    } else {
+        handleSequence_ = alt ? std::vector<Range>{} : std::vector{*section};
+        ranges = handleSequence_;
     }
+    auto sequence = std::move(handleSequence_);
+    auto savedRectangles = ctrl ? std::move(retainedRectangles_) : std::vector<std::vector<Range>>{};
+    if (ctrl && !rectanglePieces_.empty()) savedRectangles.push_back(std::move(rectanglePieces_));
+    const bool anchorHigher = shift && previousAnchor ? handleAnchorHigher_ : higher;
+    clearMultipleSelection();
+    retainedRectangles_ = std::move(savedRectangles);
+    handleAnchor_ = shift && previousAnchor ? previousAnchor : std::optional{key};
+    handleAnchorHigher_ = anchorHigher;
+    handleSequence_ = std::move(sequence);
     if (higher) sectionCycle_ = key;
     else clearSectionCycle();
+    if (ranges.size() > 1) selectedRanges_ = ranges;
+    document_.select(ranges.empty() ? Range{key.start, key.start} : ranges.back());
     typing_ = false;
     verticalGoal_.reset();
     selectionBackward_ = false;
-    if (const auto section = document_.structure().sectionAt(key)) document_.select(*section);
     synchronize(false);
     SetFocus(edit_);
-}
-
-void Editor::applySectionClick() {
-    const auto previous = pendingSectionClick_;
-    cancelSectionClick();
-    if (!previous || previous != sectionCycle_) return;
-    const auto paragraph = groupAt(document_.structure().paragraphs, previous->start);
-    const auto levels = document_.structure().sectionLevels(paragraph);
-    if (levels.size() < 2) return;
-    const auto level = std::find(levels.begin(), levels.end(), previous->level);
-    const auto next = level == levels.end() || std::next(level) == levels.end() ? levels.front() : *std::next(level);
-    selectHandle({previous->start, next}, true);
 }
 
 RECT Editor::gutter(std::size_t page, bool higher) const {
@@ -1075,14 +1126,17 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
     for (Offset start = row.start; start < row.end;) {
         const auto relative = start - row.start;
         while (marker != view.folds.end() && marker->display.end <= start) ++marker;
-        const auto markerStart = marker == view.folds.end() ? row.end : marker->display.end - foldMarker.size();
-        const bool inkMarker = marker != view.folds.end() && markerStart <= start;
-        const auto end = std::min(row.end, inkMarker ? marker->display.end : markerStart);
+        const auto markerStart = marker == view.folds.end() ? row.end : marker->marker.start;
+        const bool inkMarker = marker != view.folds.end() && marker->marker.start <= start && start < marker->marker.end;
+        const bool inkInfo = marker != view.folds.end() && marker->info.start <= start && start < marker->info.end;
+        const auto boundary = inkMarker ? marker->marker.end : inkInfo ? marker->info.end :
+            marker != view.folds.end() && start >= markerStart ? marker->display.end : markerStart;
+        const auto end = std::min(row.end, boundary);
         const int left = x + positions[relative];
         HGDIOBJ font = nullptr;
         COLORREF ink{};
-        if (inkMarker) {
-            fill(dc, {left, y, x + positions[end - row.start], y + pitch}, palette().hover);
+        if (inkMarker || inkInfo) {
+            if (inkMarker) fill(dc, {left, y, x + positions[end - row.start], y + pitch}, palette().hover);
             font = SelectObject(dc, foldFont_);
             ink = SetTextColor(dc, palette().muted);
         }
@@ -1102,7 +1156,7 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
             const auto count = last - first;
             drawTextRow(dc, value.substr(first, count), std::span<const int>(positions).subspan(first, count + 1), x, y);
         }
-        if (inkMarker) {
+        if (inkMarker || inkInfo) {
             SetTextColor(dc, ink);
             SelectObject(dc, font);
         }
