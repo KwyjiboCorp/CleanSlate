@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <cstddef>
 #include <functional>
 #include <optional>
@@ -24,7 +25,6 @@ struct Range {
 struct Boundary {
     Range span;
     std::size_t strength{};
-    [[nodiscard]] std::size_t level() const { return strength ? strength : span.length() - 1; }
 };
 
 struct SectionKey {
@@ -38,9 +38,10 @@ inline constexpr auto structureFactorCount = static_cast<std::size_t>(StructureF
 
 struct StructureAnalysis {
     std::array<bool, structureFactorCount> enabled{true, true, true, true, true, true};
-    std::array<unsigned, structureFactorCount> multipliers{1, 1, 1, 1, 1, 1};
+    std::array<int, structureFactorCount> multipliers{10, 10, 10, 10, 10, 10}; // Tenths of a point.
     unsigned uppercasePercent{66};
     unsigned shortWords{8};
+    unsigned numberCharacters{10};
     unsigned firstBonus{3};
     unsigned orderSize{1};
     unsigned cap{5};
@@ -48,8 +49,13 @@ struct StructureAnalysis {
     friend bool operator==(const StructureAnalysis&, const StructureAnalysis&) = default;
 };
 
+inline constexpr int maxMultiplierTenths = 10'000;
+[[nodiscard]] std::optional<int> parseMultiplier(std::wstring_view value);
+[[nodiscard]] std::wstring formatTenths(std::int64_t value);
+
 struct ParagraphScore {
-    Offset weight{}, rawOrder{}, order{}, indentation{};
+    std::int64_t weight{}, rawOrder{};
+    Offset order{}, indentation{};
 };
 
 struct ParagraphFragment {
@@ -72,26 +78,17 @@ struct Structure {
     [[nodiscard]] std::size_t handleLevel(std::size_t paragraph) const;
     [[nodiscard]] std::optional<SectionKey> sectionHandle(std::size_t paragraph) const;
     [[nodiscard]] std::size_t sectionOrder(SectionKey key) const;
-    [[nodiscard]] Range handleSection(std::size_t paragraph) const;
     [[nodiscard]] std::optional<Range> sectionAt(SectionKey key) const;
-    [[nodiscard]] std::vector<std::size_t> sectionLevels(std::size_t paragraph) const;
-    [[nodiscard]] std::vector<Range> dragGroups(SectionKey key, bool paragraphDrops) const;
 
 private:
     friend class Document;
     std::vector<std::size_t> collectionLevels_;
-    std::vector<std::size_t> indentTree_;
-    std::vector<std::size_t> boundaryOrders_;
-    void updateBoundaryOrders();
-    [[nodiscard]] std::size_t boundaryOrder(std::size_t boundary) const;
-    [[nodiscard]] std::size_t sharedIndent(Range section) const;
 };
 
 struct Snapshot {
     std::wstring text;
     Range selection;
 };
-[[nodiscard]] std::optional<Snapshot> moveText(std::wstring_view text, Range selection, Offset target, bool copy);
 
 struct MovePreview {
     Snapshot snapshot;
@@ -100,13 +97,8 @@ struct MovePreview {
         Offset destination;
     };
     std::vector<Relocation> relocations;
-    std::size_t level{};
-    bool keepStrongerBoundaries{};
-    bool repaginate{};
-    std::vector<Range> slots;
     std::vector<Range> selectionRanges;
     [[nodiscard]] Offset map(Offset source) const;
-    [[nodiscard]] Offset mapSlot(Offset source) const;
 };
 
 struct HistoryView {
@@ -160,16 +152,12 @@ public:
     bool undo(HistoryView* view = nullptr);
     bool redo(HistoryView* view = nullptr);
 
-    [[nodiscard]] std::optional<MovePreview> previewMove(std::size_t level, std::size_t from, std::size_t insertion) const;
-    [[nodiscard]] std::optional<MovePreview> previewStep(std::size_t level, std::span<const Range> selected, int direction) const;
-    [[nodiscard]] std::optional<MovePreview> previewSectionMove(SectionKey key, std::span<const Range> groups,
-                                                               std::size_t insertion) const;
 
 private:
     Snapshot current_;
     std::wstring saved_;
     std::vector<Range> savedParagraphs_;
-    std::optional<StructureAnalysis> analysis_;
+    StructureAnalysis analysis_;
     Structure structure_;
     std::vector<Range> lines_;
     std::size_t revision_{};
@@ -187,8 +175,6 @@ private:
     std::vector<HistoryStep> undo_;
     std::vector<HistoryStep> redo_;
     bool restore(std::vector<HistoryStep>& from, std::vector<HistoryStep>& to, HistoryView* view);
-    std::optional<MovePreview> previewMove(std::span<const Range> groups, std::size_t from, std::size_t insertion) const;
-    MovePreview reorderGroups(std::span<const Range> groups, std::span<const std::size_t> order) const;
     void updateStructure();
 };
 
@@ -224,6 +210,7 @@ struct Projection {
         Offset section;
         Range marker, info, secondRow, lastRow;
         Offset sectionEnd{}, anchorRow{}, visibleThrough{};
+        bool keepAnchor{true};
     };
     std::wstring text;
     std::vector<Fold> folds;
@@ -231,9 +218,6 @@ struct Projection {
     [[nodiscard]] Offset toDisplay(Offset source) const;
 };
 
-[[nodiscard]] Projection projectFolds(std::wstring_view text, std::vector<Range> sections,
-                                      const std::vector<Range>& rows,
-                                      const std::function<Offset(Range)>& fitInline = {});
 [[nodiscard]] Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sections,
                                              const std::vector<Range>& rows, bool additionalInfo);
 [[nodiscard]] std::vector<Range> compactRows(std::span<const Range> rows, const Projection& projection);
@@ -254,7 +238,6 @@ struct Page {
 
 using Measure = std::function<int(std::wstring_view)>;
 [[nodiscard]] std::vector<Page> paginate(std::wstring_view text, const Measure& measure, int asciiAdvance = 0);
-[[nodiscard]] std::vector<Page> movePages(const std::vector<Page>& printed, const MovePreview& move);
 void replacePrintedLines(std::vector<Page>& printed, const std::vector<Page>& replacement,
                          std::wstring_view text, Range oldLines, Offset replacementEnd);
 [[nodiscard]] Offset previousGlyph(std::wstring_view text, Offset offset);

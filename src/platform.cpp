@@ -221,19 +221,28 @@ std::optional<StructureAnalysis> readAnalysisRules(std::wistream& data) {
     StructureAnalysis parsed;
     data >> parsed.uppercasePercent >> parsed.shortWords >> parsed.firstBonus >> parsed.orderSize >>
         parsed.cap >> parsed.capEnabled;
-    for (std::size_t n = 0; n + 1 < structureFactorCount; ++n) data >> parsed.enabled[n] >> parsed.multipliers[n];
     if (!data) return {};
-    // Older INI files stop after the original five factors.
-    if (!(data >> parsed.enabled.back() >> parsed.multipliers.back())) {
-        parsed.enabled.back() = parsed.enabled[2];
-        parsed.multipliers.back() = 1;
+    for (std::size_t n = 0; n < structureFactorCount; ++n) {
+        bool enabled;
+        std::wstring multiplier;
+        if (!(data >> enabled)) {
+            if (n + 1 != structureFactorCount || !data.eof()) return {};
+            parsed.enabled.back() = parsed.enabled[2];
+            break;
+        }
+        if (!(data >> multiplier)) return {};
+        const auto value = parseMultiplier(multiplier);
+        if (!value) return {};
+        parsed.enabled[n] = enabled;
+        parsed.multipliers[n] = *value;
     }
+    unsigned numberCharacters;
+    if (data >> numberCharacters) parsed.numberCharacters = std::clamp(numberCharacters, 1u, 1000u);
     parsed.uppercasePercent = std::min(parsed.uppercasePercent, 100u);
     parsed.shortWords = std::clamp(parsed.shortWords, 1u, 1000u);
     parsed.firstBonus = std::min(parsed.firstBonus, 1000u);
     parsed.orderSize = std::clamp(parsed.orderSize, 1u, 1000u);
     parsed.cap = std::clamp(parsed.cap, 1u, 1000u);
-    for (auto& factor : parsed.multipliers) factor = std::clamp(factor, 1u, 1000u);
     return parsed;
 }
 
@@ -241,7 +250,8 @@ void writeAnalysisRules(std::wostream& line, const StructureAnalysis& rules) {
     line << rules.uppercasePercent << L' ' << rules.shortWords << L' ' << rules.firstBonus <<
         L' ' << rules.orderSize << L' ' << rules.cap << L' ' << rules.capEnabled;
     for (std::size_t n = 0; n < structureFactorCount; ++n)
-        line << L' ' << rules.enabled[n] << L' ' << rules.multipliers[n];
+        line << L' ' << rules.enabled[n] << L' ' << formatTenths(rules.multipliers[n]);
+    line << L' ' << rules.numberCharacters;
 }
 } // namespace
 
@@ -249,7 +259,7 @@ Settings::Settings() {
     StructureAnalysis blanks, headings;
     blanks.enabled = {true, false, false, false, false, false};
     headings.enabled = {true, false, true, true, true, true};
-    headings.multipliers[2] = 2;
+    headings.multipliers[2] = 20;
     analysisPresets = {{L"Balanced", {}}, {L"Blank lines", blanks}, {L"Headings", headings}};
     for (std::size_t i = 0; i < commands.size(); ++i) keys[i] = commands[i].shortcut;
 }
@@ -279,6 +289,11 @@ Settings Settings::load(const std::filesystem::path& path) {
             settings.dark = value == L"Dark";
         }
         else if (name == L"View") settings.paged = value == L"Paged";
+        else if (name == L"PlainPageBreaks") settings.plainPageBreaks = value == L"On";
+        else if (name == L"SoftBreakSpace") settings.softBreakSpace = value == L"ZeroWidth" ? SoftBreakSpace::zeroWidth :
+            value == L"Regular" ? SoftBreakSpace::regular : SoftBreakSpace::nonBreaking;
+        else if (name == L"FormattingSigns") settings.formattingSigns = value == L"Off" ? CountVisibility::hidden :
+            value == L"Always" ? CountVisibility::always : CountVisibility::selection;
         else if (name == L"Wrap") settings.wrap = value != L"Off";
         else if (name == L"WrapSnap") {
             if (value == L"Always") settings.wrapSnap = WrapSnap::always;
@@ -374,6 +389,11 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (systemTheme) changes += L"Theme=System\r\n";
     else if (dark) changes += L"Theme=Dark\r\n";
     if (paged) changes += L"View=Paged\r\n";
+    if (plainPageBreaks) changes += L"PlainPageBreaks=On\r\n";
+    if (softBreakSpace == SoftBreakSpace::zeroWidth) changes += L"SoftBreakSpace=ZeroWidth\r\n";
+    else if (softBreakSpace == SoftBreakSpace::regular) changes += L"SoftBreakSpace=Regular\r\n";
+    if (formattingSigns == CountVisibility::hidden) changes += L"FormattingSigns=Off\r\n";
+    else if (formattingSigns == CountVisibility::always) changes += L"FormattingSigns=Always\r\n";
     if (wrap) changes += L"Wrap=On\r\n";
     if (wrapColumns) changes += L"WrapColumns=" + std::to_wstring(wrapColumns) + L"\r\n";
     if (wrapSnap == WrapSnap::always) changes += L"WrapSnap=Always\r\n";
@@ -573,7 +593,7 @@ bool drawTextRow(HDC dc, std::wstring_view row, std::span<const int> positions, 
     std::vector<int> advances(row.size());
     for (Offset i = 0; i < row.size(); ++i) advances[i] = positions[i + 1] - positions[i];
     for (Offset start = 0; start < row.size();) {
-        const auto end = std::min(row.find(L'\t', start), row.size());
+        const auto end = std::min(row.find_first_of(L"\t\u200b", start), row.size());
         if (end > start) {
             if (!ExtTextOutW(dc, x + positions[start], y, 0, nullptr, row.data() + start,
                 static_cast<UINT>(end - start), advances.data() + start)) return false;

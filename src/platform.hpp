@@ -75,11 +75,16 @@ struct AnalysisPreset {
     bool operator==(const AnalysisPreset&) const = default;
 };
 
+enum class SoftBreakSpace { nonBreaking, zeroWidth, regular };
+
 struct Settings {
     bool dark{};
     bool systemTheme{};
     bool paged{};
     bool wrap{};
+    bool plainPageBreaks{};
+    SoftBreakSpace softBreakSpace{SoftBreakSpace::nonBreaking};
+    CountVisibility formattingSigns{CountVisibility::selection};
     int wrapColumns{};
     WrapSnap wrapSnap{WrapSnap::adjust};
     int wrapPadding{defaultWrapPadding};

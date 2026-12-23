@@ -43,6 +43,7 @@ inline constexpr UINT themeTimer = 7;
 inline constexpr UINT statusTimer = 9;
 inline constexpr UINT textDragTimer = 10;
 inline constexpr UINT placementClipboardTimer = 11;
+inline constexpr UINT handleClickTimer = 12;
 inline constexpr int minimumZoom = 25;
 inline constexpr int maximumZoom = 200;
 
@@ -53,6 +54,7 @@ enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSe
 enum WindowCommand : UINT { restoreWindow = 5100, moveWindow, sizeWindow, minimizeWindow,
     maximizeWindow, closeWindow, pinWindow, toggleTheme, followTheme, toggleCleanMode };
 enum WrapCommand : UINT { wrapAdjust = 5300, wrapAlways, wrapNever, wrapToggle, toolsSubmenu };
+enum DisplayCommand : UINT { signsHidden = 5400, signsSelection, signsAlways, signsMenu };
 enum PlacementCommand : UINT { placementFill = 5200, placementOverlap, placementObscure, placementApply, placementCancel };
 
 class Paint {
@@ -356,8 +358,6 @@ private:
         double scrollRemainder{};
         bool compact{};
         bool autoCompact{};
-        bool paragraphDrops{};
-        bool controlDown{};
         bool shiftDown{};
         bool settling{};
         bool dropped{};
@@ -560,6 +560,7 @@ private:
     void renderStatus();
     void renderWorkspace();
     void drawPage(HDC dc, std::size_t index, const Page& page);
+    void drawPlainPageBreaks(HDC dc);
     void drawRows(HDC dc, const RECT& body, std::size_t count, const Page* page);
     RECT caretBox() const;
     void drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,
@@ -585,6 +586,9 @@ private:
     struct Handle { std::size_t paragraph, page; bool higher; RECT icon; };
     SectionKey handleKey(const Handle& handle) const;
     void clearSectionCycle();
+    struct HandleClick { SectionKey key; bool higher, ctrl, shift, alt; };
+    std::optional<HandleClick> pendingHandleClick_;
+    void finishHandleClick(bool select);
     void selectHandle(SectionKey key, bool higher, bool ctrl = false, bool shift = false, bool alt = false);
     std::vector<Handle> visibleHandles() const;
     RECT handleHighlight(Range section, std::size_t page, bool higher) const;

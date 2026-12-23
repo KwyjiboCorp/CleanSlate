@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <locale>
 #include <unordered_map>
-#include <numeric>
+#include <cstdlib>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -76,22 +76,46 @@ const std::ctype<wchar_t>& characterTypes() {
 }
 } // namespace
 
+std::optional<int> parseMultiplier(std::wstring_view value) {
+    if (value.empty()) return std::nullopt;
+    const bool negative = value.front() == L'-';
+    if (negative || value.front() == L'+') value.remove_prefix(1);
+    const auto decimal = value.find_first_of(L".,");
+    const auto whole = value.substr(0, decimal);
+    const auto fraction = decimal == std::wstring_view::npos ? std::wstring_view{} : value.substr(decimal + 1);
+    const auto digit = [](wchar_t unit) { return L'0' <= unit && unit <= L'9'; };
+    if ((whole.empty() && fraction.empty()) || !std::all_of(whole.begin(), whole.end(), digit) ||
+        !std::all_of(fraction.begin(), fraction.end(), digit) ||
+        (fraction.size() > 1 && fraction.substr(1).find_first_not_of(L'0') != std::wstring_view::npos))
+        return std::nullopt;
+    int units = 0;
+    for (const auto ch : whole) {
+        units = units * 10 + ch - L'0';
+        if (units > maxMultiplierTenths / 10) return std::nullopt;
+    }
+    const auto tenths = units * 10 + (fraction.empty() ? 0 : fraction.front() - L'0');
+    if (tenths > maxMultiplierTenths) return std::nullopt;
+    return negative ? -tenths : tenths;
+}
+
+std::wstring formatTenths(std::int64_t value) {
+    auto output = value < 0 && value > -10 ? std::wstring(L"-0") : std::to_wstring(value / 10);
+    if (const auto fraction = value % 10) output += L"." + std::to_wstring(std::abs(fraction));
+    return output;
+}
+
 Offset Structure::paragraphIndent(Offset start) const {
-    if (paragraphs.empty()) return 0;
-    const auto index = groupAt(paragraphs, start);
-    if (!scores.empty()) return scores[index].indentation;
-    return sharedIndent(paragraphs[index]);
+    return paragraphs.empty() ? 0 : scores[groupAt(paragraphs, start)].indentation;
 }
 
 std::vector<Range> Structure::groups(std::size_t level) const {
     if (level == 0) throw std::invalid_argument("Structure levels start at one");
     if (level == 1 || paragraphs.empty()) return paragraphs;
-
     std::vector<Range> result;
     Offset start = content.start;
     for (std::size_t n = 0; n < boundaries.size(); ++n) {
         const auto& boundary = boundaries[n];
-        if ((scores.empty() ? boundary.level() : scores[n + 1].order + 1) < level) continue;
+        if (handleLevel(n + 1) < level) continue;
         result.push_back({start, boundary.span.start});
         start = boundary.span.end;
     }
@@ -103,31 +127,16 @@ std::size_t Structure::levelCount() const {
     return collectionLevels_.empty() ? 1 : collectionLevels_.front();
 }
 
-std::size_t Structure::handleLevel(std::size_t paragraph) const {
-    if (!scores.empty()) return scores.at(paragraph).order + 1;
-    // The root has no siblings. Use the strongest actual break at the first handle.
-    return paragraph == 0 ? levelCount() : boundaries.at(paragraph - 1).level();
-}
+std::size_t Structure::handleLevel(std::size_t paragraph) const { return scores.at(paragraph).order + 1; }
 
 std::optional<SectionKey> Structure::sectionHandle(std::size_t paragraph) const {
-    if (paragraph >= paragraphs.size()) return std::nullopt;
-    const auto body = paragraphs[paragraph];
-    if (body == content) return std::nullopt;
-    const auto level = handleLevel(paragraph);
-    if (!scores.empty()) {
-        for (auto candidate : collectionLevels_) {
-            if (candidate > level) continue;
-            const auto group = sectionAt({body.start, candidate});
-            if (group && *group != content) return SectionKey{body.start, candidate};
-        }
-        return std::nullopt;
+    if (paragraph >= paragraphs.size() || paragraphs[paragraph] == content) return std::nullopt;
+    for (auto candidate : collectionLevels_) {
+        if (candidate > handleLevel(paragraph)) continue;
+        const SectionKey key{paragraphs[paragraph].start, candidate};
+        if (const auto group = sectionAt(key); group && *group != content) return key;
     }
-    if (level > 1 || sectionOrder({body.start, 1}) > 1) return SectionKey{body.start, level};
     return std::nullopt;
-}
-
-Range Structure::handleSection(std::size_t paragraph) const {
-    return *sectionAt({paragraphs.at(paragraph).start, handleLevel(paragraph)});
 }
 
 std::optional<Range> Structure::sectionAt(SectionKey key) const {
@@ -135,102 +144,13 @@ std::optional<Range> Structure::sectionAt(SectionKey key) const {
     const auto paragraph = groupAt(paragraphs, key.start);
     if (paragraphs[paragraph].start != key.start || key.level > handleLevel(paragraph)) return std::nullopt;
     if (key.level == 1) return paragraphs[paragraph];
-    for (auto i = paragraph; i < boundaries.size(); ++i) {
-        if ((scores.empty() ? boundaries[i].level() : scores[i + 1].order + 1) >= key.level) return Range{key.start, boundaries[i].span.start};
-    }
+    for (auto i = paragraph; i < boundaries.size(); ++i)
+        if (handleLevel(i + 1) >= key.level) return Range{key.start, boundaries[i].span.start};
     return Range{key.start, content.end};
 }
 
-std::vector<std::size_t> Structure::sectionLevels(std::size_t paragraph) const {
-    const auto handle = sectionHandle(paragraph);
-    std::vector<std::size_t> available;
-    if (!handle) return available;
-    const auto highest = handle->level;
-    if (highest == 1) return {1};
-    std::optional<Range> previous;
-    const auto start = paragraphs[paragraph].start;
-    for (const auto level : collectionLevels_) {
-        if (level > highest) continue;
-        const auto group = sectionAt({start, level});
-        if (group && group != previous && *group != content) {
-            available.push_back(level);
-            previous = group;
-        }
-    }
-    if (previous && *previous != paragraphs[paragraph]) available.push_back(1);
-    return available;
-}
-
-std::size_t Structure::sharedIndent(Range section) const {
-    auto first = groupAt(paragraphs, section.start) + paragraphs.size();
-    auto last = groupAt(paragraphs, section.end) + 1 + paragraphs.size();
-    auto indent = std::size_t(-1);
-    while (first < last) {
-        if (first % 2) indent = std::min(indent, indentTree_[first++]);
-        if (last % 2) indent = std::min(indent, indentTree_[--last]);
-        first /= 2;
-        last /= 2;
-    }
-    return indent;
-}
-
 std::size_t Structure::sectionOrder(SectionKey key) const {
-    if (!scores.empty()) return key.level > 1 ? key.level - 1 : scores[groupAt(paragraphs, key.start)].order;
-    const auto section = sectionAt(key);
-    return section ? key.level + sharedIndent(*section) : key.level;
-}
-
-std::size_t Structure::boundaryOrder(std::size_t boundary) const {
-    if (!scores.empty()) return scores[boundary + 1].order;
-    return boundaryOrders_.empty() ? boundaries[boundary].level() : boundaryOrders_[boundary];
-}
-
-void Structure::updateBoundaryOrders() {
-    if (boundaries.empty()) return;
-    boundaryOrders_.reserve(boundaries.size());
-    for (const auto& boundary : boundaries) boundaryOrders_.push_back(boundary.level());
-
-    // Split collections from the strongest blank lines down. Each new interval
-    // has reached the highest separator level at which that exact scope exists.
-    std::vector<std::size_t> split(boundaries.size());
-    std::iota(split.begin(), split.end(), 1);
-    std::sort(split.begin(), split.end(), [&](auto a, auto b) {
-        return boundaries[a - 1].level() > boundaries[b - 1].level();
-    });
-    std::set<std::size_t> cuts{0, paragraphs.size()};
-    const auto promote = [&](std::size_t first, std::size_t last, std::size_t base) {
-        const auto score = base + sharedIndent({paragraphs[first].start, paragraphs[last - 1].end});
-        if (first) boundaryOrders_[first - 1] = std::max(boundaryOrders_[first - 1], score);
-        if (last < paragraphs.size()) boundaryOrders_[last - 1] = std::max(boundaryOrders_[last - 1], score);
-    };
-    for (auto first = split.begin(); first != split.end();) {
-        const auto base = boundaries[*first - 1].level();
-        auto last = first;
-        while (last != split.end() && boundaries[*last - 1].level() == base) cuts.insert(*last++);
-        for (auto splitPoint = first; splitPoint != last; ++splitPoint) {
-            const auto cut = cuts.find(*splitPoint);
-            promote(*std::prev(cut), *cut, base);
-            promote(*cut, *std::next(cut), base);
-        }
-        first = last;
-    }
-}
-
-std::vector<Range> Structure::dragGroups(SectionKey key, bool paragraphDrops) const {
-    const auto held = sectionAt(key);
-    if (!held) return {};
-    if (!scores.empty() && key.level == 1) return paragraphs;
-    if (scores.empty() && !paragraphDrops && boundaryOrders_.empty()) return groups(key.level);
-
-    const auto score = paragraphDrops && !scores.empty() ? 0 : paragraphDrops ? 1 : sectionOrder(key);
-    std::vector<Range> targets{paragraphs.front()};
-    for (std::size_t n = 1; n < paragraphs.size(); ++n) {
-        const auto row = paragraphs[n];
-        const bool insideHeld = held->start < row.start && row.start < held->end;
-        if (!insideHeld && boundaryOrder(n - 1) >= score) targets.push_back(row);
-        else targets.back().end = row.end;
-    }
-    return targets;
+    return key.level > 1 ? key.level - 1 : paragraphs.empty() ? 0 : scores[groupAt(paragraphs, key.start)].order;
 }
 
 std::size_t groupAt(const std::vector<Range>& groups, Offset offset) {
@@ -321,7 +241,7 @@ Document::SelectionStats Document::stats(Range range) const {
         const bool space = (unit >= L'\t' && unit <= L'\r') || unit == L' ' ||
             unit == L'\u0085' || unit == L'\u00a0' || unit == L'\u1680' ||
             (unit >= L'\u2000' && unit <= L'\u200a') || unit == L'\u2028' ||
-            unit == L'\u2029' || unit == L'\u202f' || unit == L'\u205f' || unit == L'\u3000';
+            unit == L'\u2029' || unit == L'\u200b' || unit == L'\u202f' || unit == L'\u205f' || unit == L'\u3000';
         if (!space && !inWord) ++stats.words;
         inWord = !space;
     }
@@ -421,94 +341,80 @@ bool Document::redo(HistoryView* view) { return restore(redo_, undo_, view); }
 
 void Document::updateStructure() {
     ++revision_;
-    const auto& text = current_.text;
-    dirty_ = text != saved_;
-    lines_ = logicalRows(text);
+    dirty_ = current_.text != saved_;
+    lines_ = logicalRows(current_.text);
     structure_ = {};
-    structure_.content = {text.size(), text.size()};
+    auto& tree = structure_;
+    const auto& text = current_.text;
+    tree.content = {text.size(), text.size()};
+    const auto& rules = analysis_;
+    const auto weight = [&](std::size_t factor, Offset value) -> std::int64_t {
+        return rules.enabled[factor] ? static_cast<std::int64_t>(value) * rules.multipliers[factor] : 0;
+    };
+    const auto& characters = characterTypes();
     std::set<std::size_t, std::greater<>> collectionLevels;
-    std::vector<std::size_t> indents;
-    std::vector<bool> shortOpenings;
-    std::optional<std::size_t> previous;
-    for (std::size_t n = 0; n < lines_.size(); ++n) {
-        const auto line = lines_[n];
+    Offset blanks = 0, longest = 0;
+    bool shortOpening = false;
+    const auto finishParagraph = [&] {
+        auto& score = tree.scores.back();
+        score.weight += weight(1, score.indentation) + weight(3, shortOpening);
+        const auto size = static_cast<std::int64_t>(std::max(1u, rules.orderSize)) * 10;
+        score.rawOrder = score.weight / size - (score.weight % size < 0);
+        const auto order = static_cast<Offset>(std::max<std::int64_t>(0, score.rawOrder));
+        score.order = rules.capEnabled ? std::min<Offset>(order, rules.cap) : order;
+        if (score.order) collectionLevels.insert(score.order + 1);
+    };
+    for (const auto line : lines_) {
+        if (!line.length()) {
+            longest = std::max(longest, ++blanks);
+            continue;
+        }
+        blanks = 0;
         auto first = line.start;
-        while (first < line.end && (analysis_ ? trivialCharacter(text[first]) : text[first] == L'\t')) ++first;
+        while (first < line.end && trivialCharacter(text[first])) ++first;
         if (first == line.end) continue;
-        const auto indent = analysis_ ?
-            static_cast<Offset>(std::count_if(text.begin() + line.start, text.begin() + first, indentationSpace)) :
-            first - line.start;
-        if (!previous) structure_.content.start = line.start;
-        if (!previous || n > *previous + 1) {
-            structure_.paragraphs.push_back(line);
-            indents.push_back(indent);
-            if (analysis_) {
-                const auto& rules = *analysis_;
-                Offset upper = 0, cased = 0, words = 0;
-                bool inWord = false, number = false;
-                const auto& characters = characterTypes();
-                for (auto offset = first; offset < line.end; offset = nextGlyph(text, offset)) {
-                    const auto unit = text[offset];
-                    const bool upperCase = characters.is(std::ctype_base::upper, unit);
-                    upper += upperCase;
-                    cased += upperCase || characters.is(std::ctype_base::lower, unit);
-                    const bool inText = !trivialCharacter(unit);
-                    words += inText && !inWord;
-                    inWord = inText;
-                }
-                for (auto offset = line.start, column = Offset{0}; column < 10 && offset < line.end;
-                    ++column, offset = nextGlyph(text, offset)) {
-                    if (characters.is(std::ctype_base::digit, text[offset])) {
-                        number = true;
-                        break;
-                    }
-                }
-                shortOpenings.push_back(words <= rules.shortWords);
-                const auto blanks = previous ? n - *previous - 2 : n ? n - 1 : 0;
-                const auto weight = [&](std::size_t factor, Offset value) {
-                    return rules.enabled[factor] ? value * rules.multipliers[factor] : 0;
-                };
-                const auto firstWeight = weight(0, blanks) + weight(2, cased && upper * 100 >= cased * rules.uppercasePercent) +
-                    weight(4, !previous ? rules.firstBonus : 0) + weight(5, number);
-                structure_.scores.push_back({firstWeight, 0, 0, indent});
+        const auto indent = static_cast<Offset>(std::count_if(text.begin() + line.start, text.begin() + first, indentationSpace));
+        const auto opening = tree.paragraphs.empty();
+        if (opening || longest) {
+            if (opening) tree.content.start = line.start;
+            else {
+                finishParagraph();
+                tree.boundaries.push_back({{tree.paragraphs.back().end, line.start}, longest});
             }
-            if (previous) {
-                const auto strength = n - *previous - 1;
-                structure_.boundaries.push_back({{lines_[*previous].end, line.start}, strength});
-                if (strength > 1) collectionLevels.insert(strength);
+            tree.paragraphs.push_back(line);
+            Offset upper = 0, cased = 0, words = 0;
+            bool inWord = false, number = false;
+            for (auto offset = first; offset < line.end; offset = nextGlyph(text, offset)) {
+                const auto unit = text[offset];
+                const bool upperCase = characters.is(std::ctype_base::upper, unit);
+                upper += upperCase;
+                cased += upperCase || characters.is(std::ctype_base::lower, unit);
+                const bool inText = !trivialCharacter(unit);
+                words += inText && !inWord;
+                inWord = inText;
             }
+            for (auto offset = line.start, column = Offset{0}; column < rules.numberCharacters && offset < line.end;
+                 ++column, offset = nextGlyph(text, offset)) {
+                if (characters.is(std::ctype_base::digit, text[offset])) {
+                    number = true;
+                    break;
+                }
+            }
+            shortOpening = words <= rules.shortWords;
+            const auto firstWeight = weight(0, longest ? longest - 1 : 0) +
+                weight(2, cased && upper * 100 >= cased * rules.uppercasePercent) +
+                weight(4, opening ? rules.firstBonus : 0) + weight(5, number);
+            tree.scores.push_back({firstWeight, 0, 0, indent});
         } else {
-            structure_.paragraphs.back().end = line.end;
-            indents.back() = std::min(indents.back(), indent);
-            if (analysis_) shortOpenings.back() = false;
+            tree.paragraphs.back().end = line.end;
+            tree.scores.back().indentation = std::min(tree.scores.back().indentation, indent);
+            shortOpening = false;
         }
-        previous = n;
-        structure_.content.end = line.end;
+        longest = 0;
+        tree.content.end = line.end;
     }
-    if (analysis_) {
-        const auto& rules = *analysis_;
-        collectionLevels.clear();
-        for (std::size_t n = 0; n < structure_.scores.size(); ++n) {
-            auto& score = structure_.scores[n];
-            score.indentation = indents[n];
-            if (rules.enabled[1]) score.weight += indents[n] * rules.multipliers[1];
-            if (rules.enabled[3] && shortOpenings[n]) score.weight += rules.multipliers[3];
-            score.rawOrder = score.weight / std::max(1u, rules.orderSize);
-            score.order = rules.capEnabled ? std::min<Offset>(score.rawOrder, rules.cap) : score.rawOrder;
-            if (score.order) collectionLevels.insert(score.order + 1);
-        }
-        structure_.collectionLevels_.assign(collectionLevels.begin(), collectionLevels.end());
-        return;
-    }
-    structure_.collectionLevels_.assign(collectionLevels.begin(), collectionLevels.end());
-    auto& tree = structure_.indentTree_;
-    const auto count = indents.size();
-    tree.resize(count * 2);
-    std::copy(indents.begin(), indents.end(), tree.begin() + count);
-    for (auto n = count; n > 1; --n)
-        tree[n - 1] = std::min(tree[2 * (n - 1)], tree[2 * (n - 1) + 1]);
-    if (std::any_of(indents.begin(), indents.end(), [](auto indent) { return indent != 0; }))
-        structure_.updateBoundaryOrders();
+    if (!tree.paragraphs.empty()) finishParagraph();
+    tree.collectionLevels_.assign(collectionLevels.begin(), collectionLevels.end());
 }
 
 Offset MovePreview::map(Offset source) const {
@@ -518,146 +424,6 @@ Offset MovePreview::map(Offset source) const {
     const auto& relocation = *std::prev(next);
     if (source > relocation.source.end) return source;
     return relocation.destination + source - relocation.source.start;
-}
-
-std::optional<Snapshot> moveText(std::wstring_view text, Range selection, Offset target, bool copy) {
-    if (selection.start >= selection.end || selection.end > text.size() || target > text.size() ||
-        (!copy && selection.start <= target && target <= selection.end)) return std::nullopt;
-    const auto selected = segment(text, selection);
-    auto result = std::wstring(text);
-    auto destination = target;
-    if (!copy) {
-        result.erase(selection.start, selection.length());
-        if (target > selection.end) destination -= selection.length();
-    }
-    result.insert(destination, selected);
-    return Snapshot{std::move(result), {destination, destination + selection.length()}};
-}
-
-Offset MovePreview::mapSlot(Offset source) const {
-    if (slots.empty()) return map(source);
-    const auto next = std::upper_bound(relocations.begin(), relocations.end(), source,
-        [](Offset position, const Relocation& relocation) { return position < relocation.source.start; });
-    if (next != relocations.begin()) {
-        const auto i = static_cast<std::size_t>(next - relocations.begin() - 1);
-        if (i % 2 == 0) {
-            if (source == relocations[i].source.start) return slots[i / 2].start;
-            if (source == relocations[i].source.end) return slots[i / 2].end;
-        }
-    }
-    return map(source);
-}
-
-std::optional<MovePreview> Document::previewMove(std::size_t level, std::size_t from, std::size_t insertion) const {
-    const auto groups = structure_.groups(level);
-    auto move = previewMove(groups, from, insertion);
-    if (move) move->level = level;
-    return move;
-}
-
-std::optional<MovePreview> Document::previewSectionMove(SectionKey key, std::span<const Range> groups,
-                                                       std::size_t insertion) const {
-    const auto group = std::lower_bound(groups.begin(), groups.end(), key.start,
-        [](Range range, Offset start) { return range.start < start; });
-    if (group == groups.end() || group->start != key.start) return std::nullopt;
-    auto move = previewMove(groups, static_cast<std::size_t>(group - groups.begin()), insertion);
-    if (move) {
-        move->level = structure_.sectionOrder(key);
-        move->keepStrongerBoundaries = true;
-    }
-    return move;
-}
-
-std::optional<MovePreview> Document::previewMove(std::span<const Range> groups, std::size_t from, std::size_t insertion) const {
-    if (from >= groups.size() || insertion > groups.size() || insertion == from || insertion == from + 1) {
-        return std::nullopt;
-    }
-    const auto destination = insertion > from ? insertion - 1 : insertion;
-    std::vector<std::size_t> order(groups.size());
-    std::iota(order.begin(), order.end(), 0);
-    order.erase(order.begin() + static_cast<std::ptrdiff_t>(from));
-    order.insert(order.begin() + static_cast<std::ptrdiff_t>(destination), from);
-    return reorderGroups(groups, order);
-}
-
-std::optional<MovePreview> Document::previewStep(std::size_t level, std::span<const Range> selected, int direction) const {
-    if (selected.empty() || !direction || structure_.paragraphs.empty()) return std::nullopt;
-    const auto scopes = structure_.groups(level);
-    std::vector<bool> chosen(scopes.size());
-    std::size_t score = level;
-    for (const auto span : selected) {
-        auto first = groupAt(scopes, span.start);
-        if (span.length() && scopes[first].end <= span.start && first + 1 < scopes.size()) ++first;
-        const auto last = span.length() ? groupAt(scopes, span.end - 1) : first;
-        for (auto n = first; n <= last && n < scopes.size(); ++n) {
-            if (chosen[n]) continue;
-            chosen[n] = true;
-            score = std::max(score, structure_.sectionOrder({scopes[n].start, level}));
-        }
-    }
-
-    std::vector<Range> units;
-    std::vector<bool> moving;
-    std::size_t scope = 0;
-    for (std::size_t n = 0; n < structure_.paragraphs.size(); ++n) {
-        const auto paragraph = structure_.paragraphs[n];
-        if (scope + 1 < scopes.size() && paragraph.start == scopes[scope + 1].start) ++scope;
-        const bool picked = chosen[scope];
-        if (units.empty() || picked != moving.back() || (!picked && structure_.boundaryOrder(n - 1) >= score)) {
-            units.push_back(paragraph);
-            moving.push_back(picked);
-        } else units.back().end = paragraph.end;
-    }
-    if (units.size() < 2) return std::nullopt;
-
-    std::vector<std::size_t> order(units.size());
-    std::iota(order.begin(), order.end(), 0);
-    if (direction < 0) {
-        for (std::size_t n = 1; n < order.size(); ++n)
-            if (moving[order[n]] && !moving[order[n - 1]]) std::swap(order[n], order[n - 1]);
-    } else {
-        for (auto n = order.size() - 1; n > 0; --n)
-            if (moving[order[n - 1]] && !moving[order[n]]) std::swap(order[n - 1], order[n]);
-    }
-    if (std::is_sorted(order.begin(), order.end())) return std::nullopt;
-    auto move = reorderGroups(units, order);
-    move.level = score;
-    move.keepStrongerBoundaries = true;
-    for (std::size_t n = 0; n < order.size(); ++n) {
-        if (moving[order[n]]) move.selectionRanges.push_back(move.slots[n]);
-    }
-    move.snapshot.selection = move.selectionRanges.front();
-    return move;
-}
-
-MovePreview Document::reorderGroups(std::span<const Range> groups, std::span<const std::size_t> order) const {
-    const auto& text = current_.text;
-    MovePreview result;
-    auto& output = result.snapshot.text;
-    result.relocations.resize(2 * groups.size() - 1);
-    result.slots.resize(groups.size());
-    output.reserve(text.size());
-    output.append(text, 0, groups.front().start);
-    for (std::size_t index = 0; index < order.size(); ++index) {
-        const auto original = order[index];
-        result.relocations[2 * original] = {groups[original], output.size()};
-        result.slots[index].start = output.size();
-        output.append(segment(text, groups[original]));
-        result.slots[index].end = output.size();
-        if (index + 1 < order.size()) {
-            const Range separator{groups[index].end, groups[index + 1].start};
-            // The caret at a group's end belongs to that group. Blank lines
-            // strictly between groups stay with their separator slot.
-            result.relocations[2 * index + 1] = {
-                {separator.start + 1, separator.end - 1}, output.size() + 1};
-            output.append(segment(text, separator));
-        }
-    }
-    output.append(text, groups.back().end);
-    const auto first = result.map(current_.selection.start);
-    const auto last = result.map(current_.selection.end);
-    result.snapshot.selection = {std::min(first, last), std::max(first, last)};
-    return result;
 }
 
 std::vector<ParagraphFragment> Document::fragments(std::span<const Range> ranges,
@@ -678,6 +444,14 @@ std::vector<ParagraphFragment> Document::fragments(std::span<const Range> ranges
 }
 
 namespace {
+void separateParagraphs(std::wstring& left, std::wstring_view right) {
+    const auto trailing = left.find_last_not_of(L'\n');
+    const auto leading = right.find_first_not_of(L'\n');
+    const auto before = trailing == std::wstring::npos ? left.size() : left.size() - trailing - 1;
+    const auto after = leading == std::wstring_view::npos ? right.size() : leading;
+    if (before + after < 2) left.append(2 - before - after, L'\n');
+}
+
 struct FragmentText {
     std::wstring text;
     std::vector<MovePreview::Relocation> offsets;
@@ -712,7 +486,7 @@ FragmentText assembleFragments(std::wstring_view text, std::span<const Paragraph
                     std::all_of(text.begin() + previous->source.end, text.begin() + body.start, trivialCharacter) &&
                     std::count(text.begin() + previous->source.end, text.begin() + body.start, L'\n') >= 2;
                 if (naturalGap) output.append(segment(text, {previous->source.end, body.start}));
-                else output += L"\n\n";
+                else separateParagraphs(output, segment(text, body));
             }
         }
         assembled.offsets.push_back({body, output.size()});
@@ -758,12 +532,12 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
                 if (carrySeparator) {
                     cut.start = first ? paragraphs[first - 1].end : 0;
                     prefixes[&piece - pieces.data()] = {cut.start, piece.source.start};
-                } else if (first && structure_.boundaries[first - 1].strength == 1) {
+                } else if (first && structure_.boundaries[first - 1].span.length() == 2) {
                     cut.start = paragraphs[first - 1].end;
                 } else if (last + 1 < paragraphs.size()) {
                     // A long gap belongs to its position. If both sides have
                     // one, delete the body's line break and keep both runs.
-                    cut.end = structure_.boundaries[last].strength == 1 ? paragraphs[last + 1].start : cut.end + 1;
+                    cut.end = structure_.boundaries[last].span.length() == 2 ? paragraphs[last + 1].start : cut.end + 1;
                 }
             }
         }
@@ -780,7 +554,6 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
         else deletions.push_back(cut);
     }
     MovePreview move;
-    move.repaginate = true;
     auto& output = move.snapshot.text;
     output.reserve(text.size() + 8);
     bool inserted = false;
@@ -790,7 +563,7 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
         if (!range.length()) return;
         if (padAfter) {
             if (target == 0 && range.start == 0 && structure_.content.start > 0) output += L'\n';
-            else if (text[range.start] != L'\n') output += L"\n\n";
+            else if (text[range.start] != L'\n') separateParagraphs(output, segment(text, range));
             padAfter = false;
         } else if (joinAfter) {
             joinAfter = false;
@@ -814,12 +587,19 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
             output.append(prefix);
         } else if (joined && smart) {
             while (!output.empty() && horizontal(output.back())) {
+                const auto end = output.size();
                 output.pop_back();
-                if (!move.relocations.empty()) --move.relocations.back().source.end;
+                if (!move.relocations.empty()) {
+                    auto& tail = move.relocations.back();
+                    if (tail.destination + tail.source.length() == end) {
+                        if (tail.source.length() == 1) move.relocations.pop_back();
+                        else --tail.source.end;
+                    }
+                }
             }
             while (trimmed < payload.text.size() && horizontal(payload.text[trimmed])) ++trimmed;
             if (!output.empty() && output.back() != L'\n' && trimmed < payload.text.size()) output += L' ';
-        } else if (!joined && !output.empty() && output.back() != L'\n') output += L"\n\n";
+        } else if (!joined && !output.empty() && output.back() != L'\n') separateParagraphs(output, payload.text);
         const auto destination = output.size();
         for (auto offset : payload.offsets) {
             const auto discarded = offset.destination < trimmed ? trimmed - offset.destination : 0;
@@ -923,34 +703,6 @@ Offset Projection::toDisplay(Offset source) const {
     return fold.display.end + source - fold.source.end;
 }
 
-Projection projectFolds(std::wstring_view text, std::vector<Range> sections, const std::vector<Range>& rows,
-                        const std::function<Offset(Range)>& fitInline) {
-    std::sort(sections.begin(), sections.end(), [](Range a, Range b) {
-        return a.start == b.start ? a.end > b.end : a.start < b.start;
-    });
-    Projection projection;
-    projection.text.reserve(text.size());
-    Offset copied = 0;
-    for (const auto section : sections) {
-        if (section.start < copied) continue; // An enclosing fold takes precedence.
-        const auto first = std::lower_bound(rows.begin(), rows.end(), section.start,
-            [](Range row, Offset offset) { return row.start < offset; });
-        if (first == rows.end() || first->end >= section.end) continue;
-        const auto tail = std::lower_bound(std::next(first), rows.end(), section.end,
-            [](Range row, Offset offset) { return row.start < offset; });
-        const bool standalone = tail - first >= 3;
-        const auto hiddenStart = !standalone && fitInline ? fitInline(*first) : first->end;
-        projection.text.append(text.substr(copied, hiddenStart - copied));
-        const auto start = projection.text.size();
-        projection.text += standalone ? L'\n' : L' ';
-        projection.text.append(foldMarker);
-        projection.folds.push_back({{hiddenStart, section.end}, {start, projection.text.size()}, section.start});
-        copied = section.end;
-    }
-    projection.text.append(text.substr(copied));
-    return projection;
-}
-
 Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sections,
                                const std::vector<Range>& rows, bool additionalInfo) {
     std::sort(sections.begin(), sections.end(), [](Range left, Range right) {
@@ -968,15 +720,17 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
         const auto body = segment(text, section);
         const auto lines = logicalRows(body);
         std::vector<Range> paragraphs;
-        bool inParagraph = false;
+        bool startParagraph = true;
         for (auto line : lines) {
             const auto value = segment(body, line);
             const bool content = !std::all_of(value.begin(), value.end(), trivialCharacter);
             line.start += section.start;
             line.end += section.start;
-            if (content && !inParagraph) paragraphs.push_back(line);
-            else if (content) paragraphs.back().end = line.end;
-            inParagraph = content;
+            if (content) {
+                if (startParagraph) paragraphs.push_back(line);
+                else paragraphs.back().end = line.end;
+                startParagraph = false;
+            } else if (!line.length()) startParagraph = true;
         }
         if (paragraphs.empty()) continue;
         const auto first = rowAt(paragraphs.front().start);
@@ -999,14 +753,19 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
             copied = second;
             opening = rowAt(second);
         }
+        const bool hideBodyOpening = hasHeading && paragraphs.size() == 2 &&
+            std::count_if(opening, end, [&](Range row) {
+                const auto line = segment(text, row);
+                return std::any_of(line.begin(), line.end(), [](wchar_t unit) { return !trivialCharacter(unit); });
+            }) <= 3;
         const auto lastParagraph = rowAt(paragraphs.back().start);
         const auto last = std::prev(end);
         const bool shareMarkerRow = end - std::max(lastParagraph, opening + 1) >= 2;
         const auto penultimate = shareMarkerRow ? std::prev(last) : last;
         const bool keepLast = opening < last;
-        result.text.append(segment(text, {copied, opening->end}));
+        if (!hideBodyOpening) result.text.append(segment(text, {copied, opening->end}));
         const auto displayStart = result.text.size();
-        result.text += L'\n';
+        if (!hideBodyOpening) result.text += L'\n';
         const auto markerStart = result.text.size();
         result.text += foldMarker;
         const Range marker{markerStart, result.text.size()};
@@ -1024,7 +783,7 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
             Offset column = 0;
             retained = penultimate->start;
             while (retained < penultimate->end && column < prefix) {
-                column += text[retained] == L'\t' ? 4 - column % 4 : 1;
+                column += text[retained] == L'\t' ? 4 - column % 4 : text[retained] != L'\u200b';
                 retained = nextGlyph(text, retained);
             }
             if (retained > penultimate->start && retained < penultimate->end &&
@@ -1035,7 +794,7 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
                 }
             }
             while (retained < penultimate->end && trivialCharacter(text[retained])) {
-                column += text[retained] == L'\t' ? 4 - column % 4 : 1;
+                column += text[retained] == L'\t' ? 4 - column % 4 : text[retained] != L'\u200b';
                 retained = nextGlyph(text, retained);
             }
             if (retained < penultimate->end && column > prefix) result.text.append(column - prefix, L' ');
@@ -1049,8 +808,8 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
             const auto tail = [&](Offset source) { return displayEnd + source - retained; };
             lastRow = {tail(last->start), tail(last->end)};
         }
-        result.folds.push_back({{opening->end, retained}, {displayStart, displayEnd}, section.start,
-            marker, info, markerRow, lastRow, section.end, opening->start, through});
+        result.folds.push_back({{hideBodyOpening ? opening->start : opening->end, retained}, {displayStart, displayEnd}, section.start,
+            marker, info, markerRow, lastRow, section.end, opening->start, through, !hideBodyOpening});
         copied = retained;
         hiddenThrough = section.end;
     }
@@ -1065,8 +824,8 @@ std::vector<Range> compactRows(std::span<const Range> rows, const Projection& pr
     Offset hiddenThrough = 0;
     for (const auto row : rows) {
         if (row.start < hiddenThrough) continue;
-        if (fold != projection.folds.end() && fold->sectionEnd && row.start == fold->anchorRow) {
-            visible.push_back({projection.toDisplay(row.start), fold->display.start});
+        if (fold != projection.folds.end() && row.start == fold->anchorRow) {
+            if (fold->keepAnchor) visible.push_back({projection.toDisplay(row.start), fold->display.start});
             visible.push_back(fold->secondRow);
             if (fold->lastRow.length()) visible.push_back(fold->lastRow);
             hiddenThrough = fold->visibleThrough;
@@ -1103,7 +862,6 @@ std::vector<Page> projectPages(const std::vector<Page>& printed, const Projectio
     if (projection.folds.empty()) return printed;
     std::vector<Page> visible;
     auto next = projection.folds.begin();
-    const Projection::Fold* covering = nullptr;
     Offset hiddenThrough = 0;
     for (const auto& page : printed) {
         Page sheet;
@@ -1115,31 +873,13 @@ std::vector<Page> projectPages(const std::vector<Page>& printed, const Projectio
         };
         for (const auto& row : page.rows) {
             if (row.source.start < hiddenThrough) continue;
-            if (next != projection.folds.end() && next->sectionEnd) {
-                if (row.source.start == next->anchorRow) {
-                    append({projection.toDisplay(row.source.start), next->display.start});
-                    append(next->secondRow);
-                    if (next->lastRow.length()) append(next->lastRow);
-                    hiddenThrough = next->visibleThrough;
-                    ++next;
-                } else append({projection.toDisplay(row.source.start), projection.toDisplay(row.source.end)});
-                continue;
-            }
-            if (covering && covering->source.end <= row.source.start) covering = nullptr;
-            if (covering) continue;
-            if (next != projection.folds.end() && next->source.start <= row.source.end) {
-                const auto& fold = *next++;
-                const auto start = projection.toDisplay(row.source.start);
-                if (projection.text[fold.display.start] == L'\n') {
-                    append({start, fold.display.start});
-                    append({fold.display.start + 1, fold.display.end});
-                } else {
-                    append({start, fold.display.end});
-                }
-                covering = &fold;
-            } else {
-                append({projection.toDisplay(row.source.start), projection.toDisplay(row.source.end)});
-            }
+            if (next != projection.folds.end() && row.source.start == next->anchorRow) {
+                if (next->keepAnchor) append({projection.toDisplay(row.source.start), next->display.start});
+                append(next->secondRow);
+                if (next->lastRow.length()) append(next->lastRow);
+                hiddenThrough = next->visibleThrough;
+                ++next;
+            } else append({projection.toDisplay(row.source.start), projection.toDisplay(row.source.end)});
         }
         if (sheet.rows.empty()) continue;
         sheet.hiddenRows = static_cast<int>(page.rows.size()) - static_cast<int>(sheet.rows.size());
@@ -1174,13 +914,13 @@ std::vector<Page> paginate(std::wstring_view text, const Measure& measure, int a
                 while (end < lineEnd) {
                     const auto next = nextGlyph(text, end);
                     const auto glyph = text.substr(end, next - end);
-                    const auto advance = glyph == L"\t" ? tab - (pixels % tab) : measure(glyph);
+                    const auto advance = glyph == L"\t" ? tab - (pixels % tab) : glyph == L"\u200b" ? 0 : measure(glyph);
                     if (pixels + advance > width && end > start) {
                         if (wordBreak > start) end = wordBreak;
                         break;
                     }
                     pixels += advance;
-                    if (glyph == L" " || glyph == L"-" || glyph == L"\t") wordBreak = next;
+                    if (glyph == L" " || glyph == L"-" || glyph == L"\t" || glyph == L"\u200b") wordBreak = next;
                     end = next;
                 }
             }
@@ -1190,30 +930,6 @@ std::vector<Page> paginate(std::wstring_view text, const Measure& measure, int a
         if (newline == std::wstring_view::npos) break;
         line = newline + 1;
     }
-    return pages;
-}
-
-std::vector<Page> movePages(const std::vector<Page>& printed, const MovePreview& move) {
-    // Every moved section starts at a hard line break. Its already-wrapped rows
-    // can move with it, while the blank rows between sections stay in their slots.
-    std::vector<Range> rows;
-    rows.reserve(printed.size() * linesPerPage);
-    auto relocation = move.relocations.begin();
-    for (const auto& page : printed) {
-        for (const auto& row : page.rows) {
-            const auto span = row.source;
-            while (relocation != move.relocations.end() && relocation->source.end < span.start) ++relocation;
-            if (relocation == move.relocations.end() || span.start < relocation->source.start) rows.push_back(span);
-            else {
-                const auto start = relocation->destination + span.start - relocation->source.start;
-                rows.push_back({start, start + span.length()});
-            }
-        }
-    }
-    std::sort(rows.begin(), rows.end(), [](Range a, Range b) { return a.start < b.start; });
-    std::vector<Page> pages;
-    pages.reserve(printed.size());
-    for (const auto row : rows) appendPrintedRow(pages, move.snapshot.text, row);
     return pages;
 }
 

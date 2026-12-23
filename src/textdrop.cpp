@@ -288,7 +288,8 @@ void Editor::drawTextDrop(HDC dc) const {
     const auto body = settings_.paged ? pageBody(drop.page) : plainBody();
     const auto row = settings_.paged ? pages()[drop.page].rows[drop.row].source : plain_.rows[drop.row];
     const auto positions = textPositions(segment(projection_.text, {row.start, std::clamp(display, row.start, row.end)}), dc);
-    const auto x = body.left + positions.back();
+    auto x = body.left + positions.back();
+    if (!settings_.paged && settings_.wrap) x = std::min<LONG>(x, wrapGuideEdge() - scale(2));
     const auto y = body.top + pageUnit(static_cast<int>(drop.row) * paperLine);
     fill(dc, {x, y + 1, x + scale(2), y + plainLine_ - 1}, palette().accent);
 }

@@ -7,7 +7,7 @@
 namespace slate {
 namespace {
 bool cuttableGlyph(wchar_t unit) {
-    return unit != L' ' && unit != L'\t' && unit != L'\u00a0';
+    return unit != L' ' && unit != L'\t' && unit != L'\u00a0' && unit != L'\u200b';
 }
 
 Offset lineIndex(std::span<const Range> lines, Offset offset) {
@@ -21,7 +21,7 @@ void addCells(std::vector<GridCell>& row, std::wstring_view part, Offset column,
         const auto end = nextColumn(part[n], column);
         if (part[n] == L'\t') {
             for (; column < end; ++column) row.push_back({column - origin, L" "});
-        } else {
+        } else if (end > column) {
             row.push_back({column - origin, std::wstring(part.substr(n, next - n))});
         }
         column = end;
@@ -281,6 +281,11 @@ GridEdit placeGrid(std::wstring_view text, std::span<const Range> lines, const T
         for (Offset pos = 0; pos < existing.size();) {
             const auto next = nextGlyph(existing, pos);
             const auto stop = static_cast<Coordinate>(nextColumn(existing[pos], static_cast<Offset>(column)));
+            if (stop == column) {
+                output.append(existing.substr(pos, next - pos));
+                pos = next;
+                continue;
+            }
             const bool tab = existing[pos] == L'\t';
             const bool viable = mode != GridMode::obscure || tab || existing[pos] == L' ' || existing[pos] == L'\u00a0';
             if (tab && column < limit && stop > left) {
@@ -409,7 +414,7 @@ std::vector<WrappedLine> wrapLines(std::wstring_view text, std::span<const Range
                     break;
                 }
                 col = width;
-                const bool space = text[cursor] == L' ';
+                const bool space = text[cursor] == L' ' || text[cursor] == L'\u200b';
                 cursor = nextGlyph(text, cursor);
                 if (space) lastSpace = cursor;
                 if (width < columns) fitHyphen = cursor;

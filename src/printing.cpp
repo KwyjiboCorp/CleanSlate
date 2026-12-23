@@ -30,6 +30,7 @@ public:
     }
 
     int width(std::wstring_view glyph) {
+        if (glyph == L"\u200b") return 0;
         if (glyph.size() == 1 && static_cast<unsigned>(glyph[0]) < ascii_.size()) {
             auto& width = ascii_[glyph[0]];
             if (!width) width = measure(glyph);

@@ -14,38 +14,32 @@ void require(bool condition, const char* message) {
 
 void structure() {
     Document document;
+    StructureAnalysis rules;
+    rules.enabled = {true, false, false, false, false, false};
+    document.setStructureAnalysis(rules);
     document.reset(L"\nOne\nline\n\nTwo\n\n\nThree\n\n\n\nFour\n\n");
     const auto& tree = document.structure();
-    require(tree.paragraphs.size() == 4, "Expected four paragraphs");
-    require(tree.groups(2).size() == 3, "Triple break ends the first implicit collection");
-    require(tree.groups(3).size() == 2, "Quadruple break ends the first higher collection");
-    require(tree.groups(4).size() == 1, "The whole document is one higher implicit collection");
-    require(segment(document.text(), tree.groups(2).front()) == L"One\nline\n\nTwo", "Single newlines stay inside paragraphs");
-    require(tree.handleSection(0) == tree.groups(3).front(), "The first handle grabs the largest movable collection");
-    require(tree.handleSection(1) == tree.paragraphs[1], "A handle cannot grab a collection starting on an earlier paragraph");
-    require(tree.handleLevel(2) == 2 && tree.handleSection(3) == tree.groups(3).back(), "Handle levels follow the preceding separator");
-    const auto caret = tree.paragraphs[1].start + 2;
-    document.select({caret, caret});
-    auto move = document.previewMove(3, 0, 2);
-    require(move && move->snapshot.text == L"\nFour\n\n\n\nOne\nline\n\nTwo\n\n\nThree\n\n",
-        "Moves carry internal boundaries and preserve the outer blank lines");
-    require(move->snapshot.selection == Range{caret + 8, caret + 8}, "The caret stays inside the moved text");
-    require(move->map(tree.paragraphs[3].start + 2) == 3, "The caret can also follow another section displaced by the move");
-    require(move->map(tree.groups(3).front().end + 1) == 6, "Blank-line offsets stay in the separator slot");
-    require(!document.dirty(), "Drag preview must leave the document untouched");
-    document.apply(std::move(move->snapshot));
-    require(document.dirty() && document.undo() && document.selection() == Range{caret, caret} &&
-        !document.dirty() && document.redo() && document.dirty(),
-        "Committed moves participate in undo and saved state");
-    require(!document.previewMove(1, 0, 1), "Dropping at the source should be a no-op");
+    require(tree.paragraphs.size() == 4 && tree.groups(2).size() == 3 && tree.groups(3).size() == 2,
+        "Groups use the weighted order at each paragraph");
+    require(segment(document.text(), tree.groups(2).front()) == L"One\nline\n\nTwo",
+        "Single newlines stay inside paragraphs");
+    const auto four = tree.paragraphs.back();
+    const auto handle = tree.sectionHandle(3);
+    require(handle && tree.sectionAt(*handle) == four && tree.sectionOrder(*handle) == 2,
+        "A higher handle uses the same weighted model as grouping");
 }
 
 void breakRuns() {
     Document document;
+    StructureAnalysis rules;
+    rules.enabled = {true, false, false, false, false, false};
+    document.setStructureAnalysis(rules);
     document.reset(L"One" + std::wstring(50'000, L'\n') + L"Two");
     require(document.structure().levelCount() == 49'999, "Long separator runs retain their exact levels");
-    const auto after = document.previewMove(49'999, 1, 0);
-    require(after && after->snapshot.text == L"Two" + std::wstring(50'000, L'\n') + L"One", "Arbitrary hierarchy levels can move");
+    const auto& blocks = document.structure().paragraphs;
+    const auto move = document.previewSplice(document.fragments(std::array{blocks.back()}), blocks.front().end, false, true, true);
+    require(move && move->snapshot.text == L"One\n\nTwo" + std::wstring(50'000, L'\n'),
+        "The real splice keeps an arbitrary-length separator when a paragraph steps across it");
     document.reset(L"\n\n\n");
     require(document.structure().paragraphs.empty(), "A blank document has no movable paragraphs");
 }
@@ -86,23 +80,15 @@ void edits() {
 }
 
 void folds() {
-    const std::wstring source = L"One\nTwo\n\nThree\nFour\nFive\n\nSix";
-    const auto start = source.find(L"Three");
-    const auto end = source.find(L"\n\nSix");
-    const auto view = projectFolds(source, {{0, 7}, {start, end}}, logicalRows(source));
-    require(view.text == L"One ( . . . )\n\nThree\n( . . . )\n\nSix",
-        "One hidden row gets an inline marker and multiple hidden rows get their own line");
+    const std::wstring source = L"One\nTwo\nThree\nFour\nFive\n\nLater\nMore\nThird\nFourth\nFifth";
+    const auto rows = logicalRows(source);
+    const auto start = source.find(L"Later");
+    const auto view = projectCompactFolds(source, {{0, start - 2}, {start, source.size()}}, rows, false);
     require(view.folds.size() == 2, "Both folds are represented");
-    const auto six = source.find(L"Six");
-    require(view.toSource(view.toDisplay(six + 2)) == six + 2, "Visible caret offsets round trip across both folds");
-    require(view.toDisplay(6) == view.folds.front().display.start, "A caret in hidden text maps to the marker");
-    require(view.toSource(view.folds.front().display.end) == 7, "The end of the marker maps to the end of hidden text");
-    const auto nested = projectFolds(source, {{0, end}, {start, end}}, logicalRows(source));
+    const auto later = start + 2;
+    require(view.toSource(view.toDisplay(later)) == later, "Visible caret offsets round trip across folds");
+    const auto nested = projectCompactFolds(source, {{0, source.size()}, {start, source.size()}}, rows, false);
     require(nested.folds.size() == 1, "A parent fold hides nested markers");
-
-    Document document;
-    document.reset(L"One\n \nTwo\n\nThree");
-    require(document.structure().paragraphs.size() == 2, "Space on a blank-looking line prevents it from forming a boundary");
 }
 
 void foldedPrintLayout() {
@@ -115,16 +101,16 @@ void foldedPrintLayout() {
     const auto print = paginate(source, measure);
     std::vector<Range> rows;
     for (const auto& page : print) for (const auto row : page.rows) rows.push_back(row.source);
-    const auto projection = projectFolds(source, {{0, sectionEnd}}, rows);
+    const auto projection = projectCompactFolds(source, {{0, sectionEnd}}, rows, false);
     const auto display = projectPages(print, projection);
     require(display.size() == print.size() - 1, "The completely folded second page is omitted");
-    require(display.front().display == L"Opening\n( . . . )" && display.front().hiddenRows == linesPerPage - 2,
+    require(display.front().display.starts_with(L"Opening\n( . . . )") && display.front().hiddenRows == linesPerPage - 3,
         "A partially folded page keeps its opening row and shrinks");
     require(display[1].number == 3 && display[1].display.find(L"Later section") != std::wstring::npos,
         "Visible text stays on its original printed page");
     require(display.back().display == print.back().display && display.back().number == print.back().number,
         "An unaffected final page retains its composition and number");
-    const auto restored = projectPages(print, projectFolds(source, {}, rows));
+    const auto restored = projectPages(print, projectCompactFolds(source, {}, rows, false));
     require(restored.size() == print.size() && restored[1].display == print[1].display,
         "Expansion can recover the exact paper composition");
 }
@@ -153,18 +139,6 @@ void reusePrintedRows() {
         return true;
     };
     require(samePages(printed, fast), "Fixed-pitch and measured wrapping must agree");
-    for (const auto level : {1u, 2u}) {
-        const auto count = document.structure().groups(level).size();
-        for (const auto from : {Offset{0}, count / 2, count - 1}) {
-            for (const auto to : {Offset{0}, count / 3, count}) {
-                if (const auto move = document.previewMove(level, from, to)) {
-                    require(samePages(movePages(printed, *move), paginate(move->snapshot.text, measure)),
-                        "A moved preview must retain the exact page geometry and text of fresh pagination");
-                }
-            }
-        }
-    }
-
     auto cache = printed;
     const auto patch = [&](Range span, std::wstring_view inserted) {
         const auto first = document.lines()[document.lineAt(span.start).line].start;
@@ -190,17 +164,8 @@ void sectionHandlesAndCounts() {
     Document document;
     document.reset(L"One first\ncontinued\n\nTwo\n\n\nThree\n\n\n\nFour\n\nFive");
     const auto& tree = document.structure();
-    const auto first = tree.sectionLevels(0);
-    require(first == std::vector<std::size_t>{3, 2, 1}, "A section handle cycles down to paragraph scope");
-    require(tree.sectionLevels(1).empty(), "An ordinary paragraph has no higher handle");
-    const auto last = tree.sectionLevels(3);
-    require(last == std::vector<std::size_t>{3, 1}, "A section handle skips duplicate local collection ranges");
-    require(tree.sectionLevels(2) == std::vector<std::size_t>{2}, "A singleton skips a duplicate paragraph selection");
     require(tree.sectionAt({0, 1}) == tree.paragraphs.front(), "The paragraph handle selects one paragraph");
-    require(tree.sectionAt({0, 2}) == tree.groups(2).front() && tree.sectionAt({0, 3}) == tree.groups(3).front(),
-        "Each section starts at its paragraph and uses the matching break strength");
-    require(!tree.sectionAt({0, 4}) && !tree.sectionAt({tree.paragraphs[1].start, 2}),
-        "The complete document and groups that start earlier have no handle");
+    require(!tree.sectionAt({tree.paragraphs[0].start + 1, 1}), "A handle must start with its paragraph");
     document.select({0, tree.paragraphs[1].start});
     const auto counts = document.selectionStats();
     require(counts.characters == tree.paragraphs[1].start && counts.words == 3 && counts.lines == 3 && counts.paragraphs == 1,
@@ -215,44 +180,8 @@ void sectionHandlesAndCounts() {
         "Surrogate pairs count once and Unicode spaces separate words");
 }
 
-void sectionDropsAndPageCounts() {
-    Document document;
-    document.reset(L"Before\n\n\n\nAlpha\n\nBeta\n\n\nGamma\n\nDelta\n\n\n\nAfter");
-    const auto& tree = document.structure();
-    const auto alpha = document.text().find(L"Alpha");
-    const auto gamma = document.text().find(L"Gamma");
-    const auto delta = document.text().find(L"Delta");
-    const auto normal = tree.dragGroups({alpha, 2}, false);
-    require(normal.size() == 4 && normal[2].start == gamma &&
-        std::none_of(normal.begin(), normal.end(), [&](Range section) { return section.start == delta; }),
-        "Normal section drops cannot split the paragraphs of a lower order");
-    const auto section = document.previewSectionMove({alpha, 2}, normal, normal.size());
-    require(section && section->snapshot.text == L"Before\n\n\n\nGamma\n\nDelta\n\n\nAfter\n\n\n\nAlpha\n\nBeta",
-        "Sections can move across parents while preserving boundary strengths");
-    require(section->snapshot.text.substr(section->mapSlot(alpha), 5) == L"Gamma",
-        "Enclosing folded sections map to their structural slots");
-    const auto unlocked = tree.dragGroups({alpha, 2}, true);
-    require(unlocked.size() == 5 && unlocked[3].start == delta && unlocked[1] == normal[1],
-        "Ctrl permits paragraph drops without splitting the held section");
-    const auto override = document.previewSectionMove({alpha, 2}, unlocked, 3);
-    const auto measure = [](std::wstring_view) { return 64; };
-    require(override && override->snapshot.text == L"Before\n\n\n\nGamma\n\n\nAlpha\n\nBeta\n\nDelta\n\n\n\nAfter",
-        "A Ctrl drop uses the chosen paragraph slot");
-    const auto movedPages = movePages(paginate(document.text(), measure), *override);
-    const auto expected = paginate(override->snapshot.text, measure);
-    require(movedPages.size() == expected.size() && movedPages.front().display == expected.front().display,
-        "Override previews preserve print layout");
-    require(tree.dragGroups({alpha, 1}, false).size() == tree.paragraphs.size(),
-        "Paragraphs can move among all paragraph positions");
-
-    const auto moved = moveText(L"abc DEF ghi", {4, 7}, 11, false);
-    require(moved && moved->text == L"abc  ghiDEF" && moved->selection == Range{8, 11},
-        "Text moves retain the exact selected characters at an arbitrary insertion point");
-    const auto copied = moveText(L"abc DEF ghi", {4, 7}, 1, true);
-    require(copied && copied->text == L"aDEFbc DEF ghi" && copied->selection == Range{1, 4},
-        "Ctrl copies selected text to the exact insertion point");
-    require(!moveText(L"abc DEF ghi", {4, 7}, 5, false), "Dropping text inside itself leaves it untouched");
-
+void pageCounts() {
+    const auto measure = [](std::wstring_view) { return 10; };
     const auto printed = paginate(std::wstring(linesPerPage, L'\n') + L"Next page", measure);
     const auto boundary = printed.back().source().start;
     require(pagesTouched(printed, {0, boundary}) == 1 && pagesTouched(printed, {0, boundary + 1}) == 2 &&
@@ -261,24 +190,17 @@ void sectionDropsAndPageCounts() {
 }
 void indentationAndSeparators() {
     Document document;
-    document.reset(L"\t\n\t\tFirst\n\tLine\n\t\t\n\tSecond\n\t\n\nTail\n\t");
+    StructureAnalysis rules;
+    rules.enabled = {true, true, false, false, false, false};
+    document.setStructureAnalysis(rules);
+    document.reset(L"\t\n\t\tFirst\n\tLine\n\u00a0\n\tContinued\n\n\n\u200b\n\nSecond");
     const auto& tree = document.structure();
-    require(tree.paragraphs.size() == 3, "Tab-only lines count as blank");
-    require(tree.boundaries[0].level() == 1 && tree.boundaries[1].level() == 2,
-        "Whitespace bytes do not increase the separator's base level");
-    require(tree.sectionOrder({tree.paragraphs[0].start, 1}) == 2 &&
-            tree.sectionOrder({tree.paragraphs[0].start, 2}) == 3 &&
-            tree.sectionOrder({tree.paragraphs[1].start, 1}) == 2 &&
-            tree.sectionOrder({tree.paragraphs[2].start, 1}) == 1,
-        "Every scope uses its minimum shared leading tab count");
-    require(tree.content.start == 2 && tree.content.end == document.text().find(L"Tail") + 4,
-        "Leading and trailing tab-only lines remain outside the structure");
-    Document peers;
-    peers.reset(L"\t\tOne\n\nTwo\n\nThree\n\n\t\tFour");
-    const auto& levels = peers.structure();
-    require(levels.dragGroups({0, 1}, false).size() == 3 && levels.dragGroups({0, 1}, true).size() == 4,
-        "Indented paragraphs cannot split consecutive lower-scoring groups without Ctrl");
-
+    require(tree.paragraphs.size() == 2 && tree.paragraphIndent(tree.paragraphs.front().start) == 1,
+        "A spacer line inside a paragraph leaves shared indentation intact");
+    require(tree.boundaries.front().strength == 2 && tree.scores.back().order == 1,
+        "Spacer lines split true blank runs and only the longest run counts");
+    document.reset(L"Alpha\n \nBeta\n\u200b\nGamma");
+    require(document.structure().paragraphs.size() == 1, "Regular and zero-width spaces both taint a blank line");
 
     const std::wstring sample = L"ab\ncd\nef";
     const auto lines = logicalRows(sample);
@@ -401,7 +323,7 @@ void gridClipboardAndStableWraps() {
         "Clearing grid cells leaves separators, indentation and gaps intact");
 }
 
-void pasteCompositingAndHandles() {
+void pasteCompositing() {
     const TextGrid sparse{3, {{{0, L"A"}, {2, L"C"}}, {}, {{1, L"X"}}, {}}};
     const auto fill = compose(L"12345\nxy zq\nuvwxy", sparse, {0, 1}, GridMode::fill);
     require(fill.snapshot.text == L"1A\u00a0C5\nx\u00a0\u00a0\u00a0q\nu\u00a0X\u00a0y\n \u00a0\u00a0\u00a0" &&
@@ -426,55 +348,13 @@ void pasteCompositingAndHandles() {
     require(appended.snapshot.text == L"keep\n\nA\n\nZ" && appended.rows == Range{2, 5},
         "Positive placement extends the document only to the last written cell");
 
-    Document document;
-    document.reset(L"Before\r\n\t\r\n\tIndented\r\n\tContinues\r\n\r\nAfter");
-    const auto& tree = document.structure();
-    const auto handle = tree.sectionHandle(1);
-    require(handle && handle->level == 1 && tree.sectionOrder(*handle) == 2 &&
-            tree.sectionLevels(1) == std::vector<std::size_t>{1} && tree.sectionAt(*handle) == tree.paragraphs[1],
-        "A paragraph promoted by indentation exposes its section handle after an ordinary separator");
-    require(!tree.sectionHandle(0) && !tree.sectionHandle(2), "Unpromoted paragraphs have a paragraph handle only");
-    document.reset(L"\tOne and only");
-    require(!document.structure().sectionHandle(0), "The document root never exposes a separate section handle");
+
 }
 
-void inlineClipboardAndMultiMove() {
+void inlineClipboard() {
     require(inlinePaste(L" \t Alpha  middle \t\r\n \r\n\t Beta \r Gamma \t") ==
         L"Alpha  middle Beta Gamma", "Inline paste cleans seams and edges");
     require(inlinePaste(L"\t\r\n  \n").empty(), "Whitespace-only clipboard inserts nothing");
-
-    Document document;
-    document.reset(L"one\n\nTwo\n\nThree\n\nLast");
-    const auto& groups = document.structure().paragraphs;
-    const auto combined = document.previewStep(1, std::vector<Range>{{groups[1].start + 1, groups[2].start + 1}}, 1);
-    require(combined && combined->snapshot.text == L"one\n\nLast\n\nTwo\n\nThree" &&
-        combined->selectionRanges.size() == 1 &&
-        segment(combined->snapshot.text, combined->selectionRanges.front()) == L"Two\n\nThree",
-        "Contiguous partial selections move as whole paragraphs in one block");
-    const auto separated = document.previewStep(1, std::vector<Range>{{groups[1].start, groups[1].end},
-        {groups[3].start + 1, groups[3].end}}, -1);
-    require(separated && separated->snapshot.text == L"Two\n\none\n\nLast\n\nThree" &&
-        separated->selectionRanges.size() == 2, "Disjoint selected paragraphs move one slot each");
-    const auto edge = document.previewStep(1, std::vector<Range>{{groups[0].start, groups[1].start}}, -1);
-    require(!edge, "An exclusive endpoint at the next paragraph and the first boundary are respected");
-
-    Document sections;
-    sections.reset(L"A\n\nA2\n\n\nB\n\nB2\n\n\nC\n\nC2\n\n\n\n"
-                   L"\tD\n\n\tD2\n\n\nE\n\nE2\n\n\nF\n\nF2\n\n\n\nG");
-    const auto& tree = sections.structure();
-    const auto indent = sections.text().find(L"\tD");
-    const auto next = sections.text().find(L"E\n");
-    const auto tail = sections.text().find(L"G");
-    require(tree.sectionOrder({indent, 2}) == 3, "A shared tab raises a second-order section to third order");
-    const auto promoted = tree.dragGroups({indent, 2}, false);
-    const auto third = tree.dragGroups({tail, 3}, false);
-    require(promoted == third && promoted.size() == 4 && promoted[1].start == indent && promoted[2].start == next,
-        "Promoted and native third-order sections share drop boundaries");
-    const auto walked = sections.previewStep(2, std::vector<Range>{{indent, indent}}, 1);
-    require(walked && walked->selectionRanges.size() == 1 &&
-        segment(walked->snapshot.text, walked->selectionRanges.front()) == L"\tD\n\n\tD2" &&
-        walked->snapshot.text.find(L"F2") < walked->snapshot.text.find(L"\tD"),
-        "Keyboard movement steps over adjacent lower-order sections");
 
     const std::wstring mixed = L"abcd\nxyzz\nend";
     const auto copied = copyMixedGrid(mixed, logicalRows(mixed), std::vector<Range>{{0, 1}, {2, 4}, {7, 9}, {10, 11}},
@@ -489,18 +369,18 @@ void configurableHierarchyAndSplices() {
     Document document;
     StructureAnalysis rules;
     document.setStructureAnalysis(rules);
-    document.reset(L"\n\n  TITLE\n    body\n \u00a0\t\nnext words\n\n\nLAST");
+    document.reset(L"\n\n  TITLE\n    body\n \u00a0\t\n\nnext words\n\n\nLAST");
     const auto& structure = document.structure();
     require(structure.paragraphs.size() == 3, "Unicode whitespace-only lines delimit paragraphs");
     const auto first = structure.scores.front();
-    require(first.weight == 7 && first.rawOrder == 7 && first.order == 7 && first.indentation == 2,
+    require(first.weight == 70 && first.rawOrder == 7 && first.order == 7 && first.indentation == 2,
         "Scoring combines adjusted blanks, shared indentation, heading factors and the first bonus");
     require(structure.scores[1].order == 1 && structure.scores[2].order == 3,
         "Ordinary and heading paragraphs have independent scores");
     rules.capEnabled = true;
     rules.cap = 3;
     rules.orderSize = 2;
-    rules.multipliers[2] = 4;
+    rules.multipliers[2] = 40;
     document.setStructureAnalysis(rules);
     require(structure.scores.front().rawOrder == 5 && structure.scores.front().order == 3,
         "Raw order is divided before applying the optional functional cap");
@@ -602,11 +482,11 @@ void openingRulesAndGapSteps() {
     document.setStructureAnalysis(analysis);
     document.reset(L"Short\nprintable continuation\n\n123 note\n\n 12345678X9 quite a long line with many words here\n\nabcdefghij1");
     const auto& scores = document.structure().scores;
-    require(scores.size() == 4 && scores[0].weight == 0 && scores[1].weight == 2 &&
-        scores[2].weight == 1 && scores[3].weight == 1,
+    require(scores.size() == 4 && scores[0].weight == 0 && scores[1].weight == 20 &&
+        scores[2].weight == 10 && scores[3].weight == 10,
         "Short applies only to one logical line and a digit must be in the first ten characters");
 
-    document.reset(L"A\n \n\nB\n\nC");
+    document.reset(L"A\n\n\nB\n\nC");
     const auto step = [&](std::size_t paragraph, int direction, std::wstring_view expected) {
         const auto target = document.paragraphStepTarget(paragraph, paragraph, direction);
         require(target.has_value(), "A long gap is an available keyboard step");
@@ -615,9 +495,9 @@ void openingRulesAndGapSteps() {
         require(move && move->snapshot.text == expected, "Stepping across a gap retains its original blank lines");
         document.apply(move->snapshot);
     };
-    step(1, -1, L"A\n\nB\n \n\nC");
-    step(1, 1, L"A\n \n\nB\n\nC");
-    step(1, 1, L"A\n \n\nC\n\nB");
+    step(1, -1, L"A\n\nB\n\n\nC");
+    step(1, 1, L"A\n\n\nB\n\nC");
+    step(1, 1, L"A\n\n\nC\n\nB");
 
     document.reset(L"A\n\n\nB");
     step(1, -1, L"A\n\nB\n\n\n");
@@ -638,6 +518,36 @@ void headingFoldKeepsShortLastParagraph() {
     require(projected.toSource(projected.toDisplay(final)) == final, "The retained tail preserves its source offset");
 }
 
+void signedScoresAndShortBody() {
+    require(parseMultiplier(L"-2.3") == -23 && parseMultiplier(L"0,1") == 1 &&
+        !parseMultiplier(L"0.15") && formatTenths(-1) == L"-0.1", "Multiplier tenths round-trip exactly");
+    Document document;
+    StructureAnalysis rules;
+    rules.enabled = {false, false, false, true, false, true};
+    rules.multipliers[3] = -12;
+    rules.multipliers[5] = 7;
+    rules.numberCharacters = 2;
+    document.setStructureAnalysis(rules);
+    document.reset(L"A2\n\nAB2");
+    const auto& scores = document.structure().scores;
+    require(scores[0].weight == -5 && scores[0].rawOrder == -1 && scores[0].order == 0 &&
+        scores[1].weight == -12 && scores[1].rawOrder == -2 && scores[1].order == 0,
+        "The configured number window and negative tenths affect weight while functional order clamps at zero");
+    const std::wstring source = L"Heading\n\nFirst body line\nPenultimate body line\nLast body line";
+    const auto rows = logicalRows(source);
+    const auto display = projectCompactFolds(source, {{0, source.size()}}, rows, false);
+    require(display.text.starts_with(L"Heading\n\n( . . . )") &&
+        display.text.find(L"First body line") == std::wstring::npos &&
+        display.text.ends_with(L"Last body line") && compactRows(rows, display).size() == 4,
+        "The short last body paragraph does not expose its opening row");
+    document.reset(L"One\nX\n\nTwo");
+    const auto fragments = document.fragments(std::array{Range{0, 4}, Range{7, 10}});
+    require(document.fragmentText(fragments, true, true) == L"One\n\nTwo",
+        "A merge seam reuses the line break already carried by a fragment");
+    require(gridColumns(L"a\u200bb") == 2 && columnOffset(L"a\u200bb", 1) == 2,
+        "Zero-width spaces leave grid geometry unchanged");
+}
+
 int main() {
     try {
         structure();
@@ -650,17 +560,18 @@ int main() {
         compactHeadingFold();
         openingRulesAndGapSteps();
         headingFoldKeepsShortLastParagraph();
+        signedScoresAndShortBody();
         folds();
         foldedPrintLayout();
         reusePrintedRows();
         sectionHandlesAndCounts();
-        sectionDropsAndPageCounts();
+        pageCounts();
         indentationAndSeparators();
         selectionGridAndWrapping();
-        pasteCompositingAndHandles();
+        pasteCompositing();
         visualGridPlacement();
         gridClipboardAndStableWraps();
-        inlineClipboardAndMultiMove();
+        inlineClipboard();
         std::cout << "Passed structure, move, pagination and edit-history checks.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

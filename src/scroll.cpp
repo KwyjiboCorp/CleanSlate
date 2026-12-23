@@ -138,7 +138,18 @@ Editor::Scrollbar Editor::scrollbar(bool horizontal) const {
     int extent{};
     if (settings_.paged) {
         const auto& spread = visibleSpread();
-        extent = horizontal ? spread.width : spread.height;
+        extent = spread.width;
+        if (!horizontal && !spread.sheets.empty()) {
+            const auto& sheets = drag_ && drag_->moved ?
+                (drag_->preview ? drag_->targetPages : drag_->pages) : visiblePages();
+            const auto first = (spread.sheets.size() - 1) / spread.columns * spread.columns;
+            extent = 0;
+            for (auto page = first; page < spread.sheets.size(); ++page) {
+                const auto bottom = spread.sheets[page].top + pageUnit(paperMargin +
+                    static_cast<int>(sheets[page].rows.size()) * paperLine);
+                extent = std::max(extent, static_cast<int>(bottom));
+            }
+        }
     } else if (horizontal) {
         extent = settings_.wrap && wrapSnapped() ? 0 :
             pageUnit(visiblePlain().width) + scale(settings_.wrap ? gutterWidth + 5 : 3);
@@ -169,6 +180,12 @@ Editor::Scrollbar Editor::scrollbar(bool horizontal) const {
         } else {
             extent = std::max(extent, static_cast<int>(virtualEnd.y + viewportScroll_.y) + plainLine_ + scale(10));
         }
+    }
+
+    if (!horizontal) {
+        const int line = std::max(1, plainLine_);
+        const int safeHeight = std::max(0, viewport - canvasTop());
+        extent += static_cast<int>(std::lround(2.0 * safeHeight / (3.0 * line))) * line;
     }
 
     Scrollbar bar;
@@ -332,7 +349,7 @@ void Editor::drawScrollSelection(HDC dc, const Scrollbar& bar) const {
     ScreenToClient(workspace_, &pointer);
     if (const auto handle = handleAt(pointer))
         if (const auto section = document_.structure().sectionAt(handleKey(*handle)))
-            draw(*section, dark_ ? RGB(166, 154, 222) : RGB(103, 87, 166), -2, true);
+            draw(*section, dark_ ? RGB(79, 78, 105) : RGB(216, 218, 237), -2, true);
 }
 
 } // namespace slate

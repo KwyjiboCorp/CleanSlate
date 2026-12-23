@@ -360,7 +360,7 @@ void Editor::renderStatus() {
         }
         if (key) {
             const auto& score = structure.scores[groupAt(structure.paragraphs, key->start)];
-            hierarchy = std::to_wstring(structure.sectionOrder(*key)) + L" (" + std::to_wstring(score.weight) + L")";
+            hierarchy = std::to_wstring(structure.sectionOrder(*key)) + L" (" + formatTenths(score.weight) + L")";
         }
     }
     const auto countedRange = chosen ? range : Range{0, document_.text().size()};
@@ -631,6 +631,11 @@ void Editor::openWorkspaceMenu(POINT point) {
         if (selectionContainsParagraphBreak()) add(Action::liquifyParagraphs);
         add(Action::bakeWrapping);
     }
+    const auto signs = createMenu(brush);
+    addMenuItem(signs, signsHidden, L"Off", true, settings_.formattingSigns == CountVisibility::hidden);
+    addMenuItem(signs, signsSelection, L"Selected text only", true, settings_.formattingSigns == CountVisibility::selection);
+    addMenuItem(signs, signsAlways, L"Always", true, settings_.formattingSigns == CountVisibility::always);
+    addMenuItem(menu, signsMenu, L"Formatting signs", true, false, signs);
     if (!settings_.paged) addMenuItem(menu, wrapToggle, L"Enable line wrapping", true, settings_.wrap);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::properties, !path_.empty());
@@ -640,7 +645,12 @@ void Editor::openWorkspaceMenu(POINT point) {
     popup_ = Popup::none;
     DestroyMenu(menu);
     DeleteObject(brush);
-    if (chosen == wrapToggle) applyWrapCommand(chosen);
+    if (chosen >= signsHidden && chosen <= signsAlways) {
+        settings_.formattingSigns = chosen == signsHidden ? CountVisibility::hidden :
+            chosen == signsSelection ? CountVisibility::selection : CountVisibility::always;
+        saveSettings();
+        repaintGutter();
+    } else if (chosen == wrapToggle) applyWrapCommand(chosen);
     else if (chosen >= menuBase && chosen < menuBase + actionCount) run(static_cast<Action>(chosen - menuBase));
 }
 

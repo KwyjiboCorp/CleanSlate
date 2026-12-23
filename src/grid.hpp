@@ -29,7 +29,7 @@ struct GridCopy {
 };
 
 constexpr Offset nextColumn(wchar_t unit, Offset column) {
-    return unit == L'\t' ? column + 4 - column % 4 : column + 1;
+    return unit == L'\t' ? column + 4 - column % 4 : column + (unit != L'\u200b');
 }
 
 std::wstring inlinePaste(std::wstring_view text);

@@ -43,11 +43,10 @@ POINT Editor::rowPoint(const std::vector<CanvasRow>& rows, Offset offset) const 
 
 std::vector<Range> Editor::dragSections(const MovePreview* move) const {
     std::vector<Range> sections;
-    const auto add = [&](Range section, std::size_t level) {
+    const auto add = [&](Range section) {
         if (move) {
-            const bool slot = move->keepStrongerBoundaries && level > move->level;
-            const auto start = slot ? move->mapSlot(section.start) : move->map(section.start);
-            const auto end = slot ? move->mapSlot(section.end) : move->map(section.end - 1) + 1;
+            const auto start = move->map(section.start);
+            const auto end = move->map(section.end - 1) + 1;
             const auto length = move->snapshot.text.size();
             section = {std::min({start, end, length}), std::min(std::max(start, end), length)};
         }
@@ -55,12 +54,12 @@ std::vector<Range> Editor::dragSections(const MovePreview* move) const {
         sections.push_back(section);
     };
     for (const auto key : folded_) {
-        if (const auto section = document_.structure().sectionAt(key)) add(*section, document_.structure().sectionOrder(key));
+        if (const auto section = document_.structure().sectionAt(key)) add(*section);
     }
-    if (drag_->compact) for (const auto group : drag_->groups) add(group, document_.structure().sectionOrder(drag_->section));
+    if (drag_->compact) for (const auto group : drag_->groups) add(group);
     if (drag_->autoCompact && !drag_->compact) {
         if (move) sections.push_back(move->selectionRanges.front());
-        else for (const auto& piece : drag_->pieces) add(piece.source, 1);
+        else for (const auto& piece : drag_->pieces) add(piece.source);
     }
     return sections;
 }
@@ -73,9 +72,8 @@ void Editor::beginDrag(const Handle& handle, POINT point, WPARAM buttons) {
     session.origin = session.pointer = point;
     session.section = key;
     session.higherHandle = handle.higher;
-    session.controlDown = (buttons & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000);
     session.shiftDown = (buttons & MK_SHIFT) || (GetKeyState(VK_SHIFT) & 0x8000);
-    session.clickModifiers = (session.controlDown ? MK_CONTROL : 0) | (session.shiftDown ? MK_SHIFT : 0);
+    session.clickModifiers = ((buttons & MK_CONTROL) || (GetKeyState(VK_CONTROL) & 0x8000) ? MK_CONTROL : 0) | (session.shiftDown ? MK_SHIFT : 0);
     session.altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
     session.originalSelection = document_.selection();
     session.originalBackward = selectionBackward_;
@@ -106,8 +104,7 @@ void Editor::beginDrag(const Handle& handle, POINT point, WPARAM buttons) {
             session.pieces.push_back({{structure.paragraphs[first].start, structure.paragraphs[n - 1].end}});
         }
     }
-    session.groups = structure.dragGroups(key, !handle.higher);
-    session.paragraphDrops = !handle.higher;
+    session.groups = structure.groups(key.level);
     session.destination = session.pendingDestination = std::numeric_limits<std::size_t>::max();
     const auto index = settings_.paged ? pageUnder(point).value_or(0) : 0;
     const auto body = settings_.paged ? pageBody(index) : plainBody();
@@ -146,14 +143,8 @@ void Editor::startDragAnimation() {
 
 bool Editor::refreshDragModifiers() {
     auto& drag = *drag_;
-    const bool paragraphDrops = !drag.higherHandle || drag.controlDown;
     const bool compact = drag.shiftDown;
-    if (paragraphDrops == drag.paragraphDrops && compact == drag.compact) return false;
-    if (paragraphDrops != drag.paragraphDrops) {
-        drag.paragraphDrops = paragraphDrops;
-        drag.groups = document_.structure().dragGroups(drag.section, paragraphDrops);
-        drag.destination = drag.pendingDestination = std::numeric_limits<std::size_t>::max();
-    }
+    if (compact == drag.compact) return false;
     rebuildDrag(compact);
     return true;
 }
@@ -295,10 +286,12 @@ void Editor::retargetDrag(std::size_t destination) {
             drag.floatingWidth = std::max(drag.floatingWidth, textPositions(segment(after.text, visible), dc).back());
             const auto x = row.origin.x - scale(4);
             const auto y = row.origin.y;
+            const auto right = !settings_.paged && settings_.wrap ?
+                std::min<LONG>(x + width, wrapGuideEdge() + scrollPosition().x) : x + width;
             if (!drag.placeholders.empty() && drag.placeholders.back().left == x &&
                 std::abs(drag.placeholders.back().bottom - y) <= 1)
                 drag.placeholders.back().bottom = y + pitch;
-            else drag.placeholders.push_back({x, y, x + width, y + pitch});
+            else drag.placeholders.push_back({x, y, right, y + pitch});
         }
         ReleaseDC(workspace_, dc);
 
@@ -421,7 +414,11 @@ void Editor::finishDrag(bool commit) {
         const bool alt = drag.altDown;
         drag_.reset();
         if (GetCapture() == workspace_) ReleaseCapture();
-        if (commit) selectHandle(key, higher, ctrl, shift, alt);
+        if (commit) {
+            pendingHandleClick_ = HandleClick{key, higher, ctrl, shift, alt};
+            SetFocus(edit_);
+            SetTimer(window_, handleClickTimer, GetDoubleClickTime(), nullptr);
+        }
         return;
     }
     if (commit && drag.destination != drag.pendingDestination) retargetDrag(drag.pendingDestination);
@@ -479,6 +476,8 @@ void Editor::drawDrag(HDC dc, bool drawFloating) {
     if (!drawFloating) {
         for (auto slot : drag.placeholders) {
             OffsetRect(&slot, -scroll.x, -scroll.y);
+            if (!settings_.paged && settings_.wrap) slot.right = std::min<LONG>(slot.right, wrapGuideEdge());
+            if (IsRectEmpty(&slot)) continue;
             roundRect(dc, slot, scale(8), settings_.paged ? palette().line : palette().hover);
         }
         if (drag.floatingView && progress >= 1.0) {
@@ -494,6 +493,8 @@ void Editor::drawDrag(HDC dc, bool drawFloating) {
         }
         for (auto slot : drag.placeholders) {
             OffsetRect(&slot, -scroll.x, -scroll.y);
+            if (!settings_.paged && settings_.wrap) slot.right = std::min<LONG>(slot.right, wrapGuideEdge());
+            if (IsRectEmpty(&slot)) continue;
             ExcludeClipRect(dc, slot.left, slot.top, slot.right, slot.bottom);
         }
         const auto draw = [&](const Drag::RowMotion& row) {

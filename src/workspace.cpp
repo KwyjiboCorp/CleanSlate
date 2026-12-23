@@ -744,6 +744,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             notification->hwndFrom == edit_ && notification->code == EN_SELCHANGE) captureSelection();
         return 0;
     case WM_LBUTTONDOWN: {
+        finishHandleClick(true);
         cancelPlacementClipboard();
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placementPress(point)) return 0;
@@ -785,6 +786,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (placementPress(point)) return 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         if (const auto handle = handleAt(point)) {
+            finishHandleClick(false);
             if (drag_) finishDrag(false);
             const bool selecting = alt || (wParam & (MK_CONTROL | MK_SHIFT)) ||
                 (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000);
@@ -873,6 +875,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (textDrag_) finishTextDrag({}, false);
         return 0;
     case WM_RBUTTONUP:
+        finishHandleClick(true);
         if (!drag_) {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (placement_) {
@@ -956,6 +959,13 @@ void Editor::clearSectionCycle() {
         sectionCycle_.reset();
         InvalidateRect(status_, nullptr, FALSE);
     }
+}
+
+void Editor::finishHandleClick(bool select) {
+    if (!pendingHandleClick_) return;
+    KillTimer(window_, handleClickTimer);
+    const auto click = *std::exchange(pendingHandleClick_, std::nullopt);
+    if (select) selectHandle(click.key, click.higher, click.ctrl, click.shift, click.alt);
 }
 
 void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bool alt) {
@@ -1164,7 +1174,6 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
         TextOutW(dc, x + mark, y, L"-", 1);
         SetTextColor(dc, old);
     }
-    if (value.empty()) return;
     auto marker = std::lower_bound(view.folds.begin(), view.folds.end(), row.start,
         [](const Projection::Fold& fold, Offset offset) { return fold.display.end <= offset; });
     for (Offset start = row.start; start < row.end;) {
@@ -1206,6 +1215,76 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
         }
         start = end;
     }
+    if (settings_.formattingSigns == CountVisibility::hidden) return;
+    const auto inSelection = [&](Offset offset) {
+        return settings_.formattingSigns == CountVisibility::always || std::any_of(selected.begin(), selected.end(),
+            [&](Range span) { return span.start <= offset && offset < span.end; });
+    };
+    const auto ink = SetTextColor(dc, palette().muted);
+    auto fold = std::lower_bound(view.folds.begin(), view.folds.end(), row.start,
+        [](const Projection::Fold& entry, Offset offset) { return entry.display.end <= offset; });
+    const auto original = [&](Offset offset) {
+        while (fold != view.folds.end() && fold->display.end <= offset) ++fold;
+        return fold == view.folds.end() || offset < fold->display.start;
+    };
+    for (Offset n = 0; n < value.size(); ++n) {
+        const auto unit = value[n];
+        if (unit != L' ' && unit != L'\u00a0' && unit != L'\t' && unit != L'\u200b') continue;
+        const int from = x + positions[n], to = x + positions[n + 1];
+        if (to < clip.left || from >= clip.right || !inSelection(row.start + n) || !original(row.start + n)) continue;
+        const int mid = y + pitch / 2;
+        if (unit == L'\u200b') {
+            stroke(dc, palette().muted, from, mid + scale(2), from, mid + scale(6));
+        } else if (unit == L'\t') {
+            const int tip = to - scale(3);
+            stroke(dc, palette().muted, from + scale(2), mid, tip, mid);
+            stroke(dc, palette().muted, tip - scale(3), mid - scale(3), tip, mid);
+            stroke(dc, palette().muted, tip, mid, tip - scale(3), mid + scale(3));
+        } else {
+            const int center = (from + to) / 2;
+            if (unit == L' ') SetPixelV(dc, center, mid, palette().muted);
+            else {
+                const int radius = std::max(1, scale(2));
+                const auto pen = GetStockObject(DC_PEN);
+                const auto previousPen = SelectObject(dc, pen);
+                const auto previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                const auto previousColor = SetDCPenColor(dc, palette().muted);
+                Ellipse(dc, center - radius, mid - radius, center + radius + 1, mid + radius + 1);
+                SetDCPenColor(dc, previousColor);
+                SelectObject(dc, previousBrush);
+                SelectObject(dc, previousPen);
+            }
+        }
+    }
+    if (row.end < view.text.size() && view.text[row.end] == L'\n' && inSelection(row.end) && original(row.end))
+        TextOutW(dc, x + positions.back(), y, L"\u00b6", 1);
+    SetTextColor(dc, ink);
+}
+
+void Editor::drawPlainPageBreaks(HDC dc) {
+    if (!settings_.plainPageBreaks || plain_.rows.empty()) return;
+    const auto& pages = printedPages();
+    if (pages.size() < 2) return;
+    const auto body = plainBody();
+    const auto first = lineAtY(canvasTop(), body.top, plain_.rows.size());
+    const auto source = projection_.toSource(plain_.rows[first].start);
+    const int left = std::max(0, marginOffset() - scale(5));
+    const int right = settings_.wrap ? std::min(canvasWidth_, wrapGuideEdge() + scale(5)) : canvasWidth_ - scale(5);
+    int lastY = -1;
+    const auto saved = SaveDC(dc);
+    IntersectClipRect(dc, left, canvasTop(), right, canvasHeight_);
+    for (auto page = std::max<std::size_t>(1, pageIndexAt(pages, source)); page < pages.size(); ++page) {
+        const auto start = pages[page].source().start;
+        const auto displayed = projection_.toDisplay(start);
+        if (projection_.toSource(displayed) != start) continue;
+        const auto y = body.top + pageUnit(static_cast<int>(plainLineAt(displayed)) * paperLine);
+        if (y >= canvasHeight_) break;
+        if (y < canvasTop() || y == lastY) continue;
+        lastY = y;
+        for (auto x = left; x < right; x += scale(9))
+            stroke(dc, palette().line, x, y, std::min(x + scale(5), right), y);
+    }
+    RestoreDC(dc, saved);
 }
 
 void Editor::drawHandles(HDC dc) {
@@ -1283,7 +1362,10 @@ void Editor::renderWorkspace() {
             const auto edge = (wrap.left + wrap.right) / 2;
             stroke(dc, wrapGrab_ ? color.accent : color.line, edge, canvasTop(), edge, canvasHeight_);
         }
-        if (!drag_ || !drag_->moved) drawRows(dc, plainBody(), visiblePlain().rows.size(), nullptr);
+        if (!drag_ || !drag_->moved) {
+            if (!placement_) drawPlainPageBreaks(dc);
+            drawRows(dc, plainBody(), visiblePlain().rows.size(), nullptr);
+        }
     }
     if (!placement_ && !composition_.empty()) {
         const auto point = caretAt(document_.selection().start);

@@ -6,6 +6,7 @@
 namespace slate {
 
 int Editor::measureGlyph(HDC dc, std::wstring_view glyph) const {
+    if (glyph == L"\u200b") return 0;
     if (glyph.size() == 1 && static_cast<unsigned>(glyph[0]) < asciiWidths_.size()) {
         auto& width = asciiWidths_[glyph[0]];
         if (width == 0) {
