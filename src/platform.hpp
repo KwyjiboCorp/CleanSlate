@@ -100,6 +100,7 @@ struct Settings {
     int chromeOpacityPercent{80};
     BusyCursorSettings busyCursor;
     std::array<CountVisibility, selectionCount> selectionCounts{defaultCounts};
+    CountVisibility hierarchyScore{CountVisibility::selection};
     StructureAnalysis analysis;
     std::vector<AnalysisPreset> analysisPresets;
     std::wstring analysisPreset{L"Balanced"};

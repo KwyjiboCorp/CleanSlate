@@ -789,12 +789,14 @@ void Editor::moveCurrent(int step, bool fromDialog) {
         }
     }
     const auto moving = std::span(pieces).subspan(from, through - from);
-    if (!join && ((step < 0 && !first) || (step > 0 && last + 1 >= slots.size()))) return;
-    const auto target = join ? (step < 0 ? pieces[*neighbor].source.end : pieces[*neighbor].source.start) :
-        step < 0 ? (level > 1 && first > 1 ? slots[first - 2].end : slots[first - 1].start) :
-        slots[last + 1].end;
+    std::optional<Offset> target;
+    if (join) target = step < 0 ? pieces[*neighbor].source.end : pieces[*neighbor].source.start;
+    else if (level == 1) target = document_.paragraphStepTarget(first, last, step);
+    else if (step < 0 && first) target = first > 1 ? slots[first - 2].end : slots[first - 1].start;
+    else if (step > 0 && last + 1 < slots.size()) target = slots[last + 1].end;
+    if (!target) return;
 
-    auto move = document_.previewSplice(moving, target, level > 1, settings_.workflow.combinePartial,
+    auto move = document_.previewSplice(moving, *target, level > 1, settings_.workflow.combinePartial,
         settings_.workflow.smartMerge, join && step < 0, join && step > 0);
     if (!move) return;
     auto inserted = move->selectionRanges.front();
@@ -1054,10 +1056,16 @@ void fillPresets(HWND dialog, const SettingsDraft& draft, std::size_t selected) 
     updatePresetButtons(dialog, draft);
 }
 
+int factorControl(std::size_t factor, bool multiplier) {
+    if (factor == static_cast<std::size_t>(StructureFactor::openingNumber))
+        return multiplier ? IDC_NUMBER_MULTIPLIER : IDC_OPENING_NUMBER;
+    return (multiplier ? IDC_MULTIPLIER_FIRST : IDC_FACTOR_FIRST) + static_cast<int>(factor);
+}
+
 void showAnalysis(HWND page, const StructureAnalysis& rules) {
     for (std::size_t n = 0; n < structureFactorCount; ++n) {
-        CheckDlgButton(page, IDC_FACTOR_FIRST + static_cast<int>(n), rules.enabled[n] ? BST_CHECKED : BST_UNCHECKED);
-        SetDlgItemInt(page, IDC_MULTIPLIER_FIRST + static_cast<int>(n), rules.multipliers[n], FALSE);
+        CheckDlgButton(page, factorControl(n, false), rules.enabled[n] ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemInt(page, factorControl(n, true), rules.multipliers[n], FALSE);
     }
     SetDlgItemInt(page, IDC_UPPERCASE_PERCENT, rules.uppercasePercent, FALSE);
     SetDlgItemInt(page, IDC_SHORT_WORDS, rules.shortWords, FALSE);
@@ -1076,8 +1084,8 @@ std::optional<StructureAnalysis> readAnalysis(HWND page, int& invalid) {
         return value;
     };
     for (std::size_t n = 0; n < structureFactorCount; ++n) {
-        result.enabled[n] = IsDlgButtonChecked(page, IDC_FACTOR_FIRST + static_cast<int>(n)) == BST_CHECKED;
-        result.multipliers[n] = number(IDC_MULTIPLIER_FIRST + static_cast<int>(n), 1, 1000);
+        result.enabled[n] = IsDlgButtonChecked(page, factorControl(n, false)) == BST_CHECKED;
+        result.multipliers[n] = number(factorControl(n, true), 1, 1000);
     }
     result.uppercasePercent = number(IDC_UPPERCASE_PERCENT, 0, 100);
     result.shortWords = number(IDC_SHORT_WORDS, 1, 1000);
@@ -1099,6 +1107,7 @@ void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& dr
     CheckDlgButton(dialog, IDC_SMART_MERGE, settings.workflow.smartMerge ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_HIDDEN_INFO, settings.workflow.hiddenInfo ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_HIERARCHY_SCORE, static_cast<UINT>(settings.hierarchyScore));
     SetDlgItemInt(dialog, IDC_DRAG_COLLAPSE, settings.workflow.dragCollapsePercent, FALSE);
     draft.filling = false;
 }
@@ -1107,7 +1116,7 @@ void displaySettingsPage(HWND dialog, bool document) {
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         const auto id = GetDlgCtrlID(child);
         if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL) continue;
-        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_DRAG_COLLAPSE) ||
+        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_HIERARCHY_SCORE) ||
             (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 16);
         ShowWindow(child, document == behavior ? SW_SHOWNA : SW_HIDE);
     }
@@ -1204,8 +1213,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         initializeBehavior(dialog, editor->settings_, *draft);
         draft->filling = true;
         auto documentSpin = IDC_DOC_SPIN_FIRST;
-        for (int field = IDC_MULTIPLIER_FIRST; field < IDC_UPPERCASE_PERCENT; ++field)
-            addSpin(documentSpin++, field, 1, 1000);
+        for (std::size_t factor = 0; factor < structureFactorCount; ++factor)
+            addSpin(documentSpin++, factorControl(factor, true), 1, 1000);
         for (const auto& [field, low, high] : {std::tuple{IDC_UPPERCASE_PERCENT, 0, 100}, std::tuple{IDC_SHORT_WORDS, 1, 1000},
             std::tuple{IDC_FIRST_BONUS, 0, 1000}, std::tuple{IDC_ORDER_SIZE, 1, 1000},
             std::tuple{IDC_ORDER_CAP, 1, 1000}, std::tuple{IDC_DRAG_COLLAPSE, 1, 100}})
@@ -1237,7 +1246,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         updatePresetButtons(dialog, *draft);
         return TRUE;
     }
-    if (!draft->filling && id >= IDC_FACTOR_FIRST && id <= IDC_CAP_ENABLED &&
+    if (!draft->filling && ((id >= IDC_FACTOR_FIRST && id <= IDC_CAP_ENABLED) ||
+        id == IDC_OPENING_NUMBER || id == IDC_NUMBER_MULTIPLIER) &&
         (HIWORD(wParam) == BN_CLICKED || HIWORD(wParam) == EN_CHANGE)) {
         int invalid = 0;
         if (const auto current = readAnalysis(dialog, invalid)) draft->unsaved = *current;
@@ -1393,6 +1403,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             return TRUE;
         }
         changes.analysis = *rules;
+        changes.hierarchyScore = static_cast<CountVisibility>(IsDlgButtonChecked(dialog, IDC_HIERARCHY_SCORE));
         const auto selected = static_cast<std::size_t>(SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0));
         changes.analysisPresets = draft->presets;
         changes.analysisPreset = selected < draft->presets.size() ? draft->presets[selected].name : L"";

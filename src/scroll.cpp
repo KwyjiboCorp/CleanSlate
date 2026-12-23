@@ -203,6 +203,7 @@ void Editor::scrollTo(POINT position) {
     if (viewportScroll_.x == position.x && viewportScroll_.y == position.y) return;
     viewportScroll_ = position;
     positionComposition();
+    if (settings_.hierarchyScore != CountVisibility::hidden) updateIndicators();
     repaintGutter();
 }
 
@@ -331,7 +332,7 @@ void Editor::drawScrollSelection(HDC dc, const Scrollbar& bar) const {
     ScreenToClient(workspace_, &pointer);
     if (const auto handle = handleAt(pointer))
         if (const auto section = document_.structure().sectionAt(handleKey(*handle)))
-            draw(*section, dark_ ? RGB(166, 154, 222) : RGB(103, 87, 166), 4, true);
+            draw(*section, dark_ ? RGB(166, 154, 222) : RGB(103, 87, 166), -2, true);
 }
 
 } // namespace slate

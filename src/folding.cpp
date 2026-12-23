@@ -25,6 +25,16 @@ std::optional<SectionKey> Editor::foldedKey(Range section) const {
     return std::nullopt;
 }
 
+std::optional<SectionKey> Editor::outerFoldAt(Offset source) const {
+    // The projected markers represent only the outermost visible folds.
+    for (const auto& fold : projection_.folds) {
+        if (fold.section > source) break;
+        if (fold.marker.length() && fold.section <= source && source < fold.sectionEnd)
+            return foldedKey(fold);
+    }
+    return {};
+}
+
 Projection Editor::makeProjection(std::wstring_view text, const std::vector<Range>& folds,
                                  const std::vector<Page>* printed) const {
     if (folds.empty()) return {std::wstring(text), {}};
@@ -113,7 +123,8 @@ void Editor::openFoldMenu(POINT point) {
     const auto key = handleKey(*handle);
     if (!handle->higher || key != sectionCycle_) clearSectionCycle();
     const auto section = *document_.structure().sectionAt(key);
-    const bool folded = foldedKey(section).has_value();
+    const auto outer = outerFoldAt(key.start);
+    const bool folded = outer.has_value() || foldedKey(section).has_value();
     const auto brush = CreateSolidBrush(palette().chrome);
     const auto menu = createMenu(brush);
     addMenuItem(menu, folded ? showSection : hideSection, folded ? L"Show" : L"Hide", folded || canFold(section));
@@ -133,7 +144,7 @@ void Editor::openFoldMenu(POINT point) {
     DeleteObject(brush);
     switch (selected) {
     case hideSection:
-    case showSection: toggleFoldAt(key); break;
+    case showSection: toggleFoldAt(outer.value_or(key)); break;
     case copySection: copy(false, section); break;
     case cutSection: copy(true, section); break;
     case cutPlaceSection: startCutPlacement(section); break;
@@ -162,6 +173,7 @@ void Editor::expandForEdit(Range span) {
 
 void Editor::toggleFoldAt(SectionKey key) {
     captureSelection();
+    key = outerFoldAt(key.start).value_or(key);
     const auto section = document_.structure().sectionAt(key);
     if (!section) return;
     auto prior = historyView();

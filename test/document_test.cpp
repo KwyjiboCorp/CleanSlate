@@ -493,7 +493,7 @@ void configurableHierarchyAndSplices() {
     const auto& structure = document.structure();
     require(structure.paragraphs.size() == 3, "Unicode whitespace-only lines delimit paragraphs");
     const auto first = structure.scores.front();
-    require(first.weight == 8 && first.rawOrder == 8 && first.order == 8 && first.indentation == 2,
+    require(first.weight == 7 && first.rawOrder == 7 && first.order == 7 && first.indentation == 2,
         "Scoring combines adjusted blanks, shared indentation, heading factors and the first bonus");
     require(structure.scores[1].order == 1 && structure.scores[2].order == 3,
         "Ordinary and heading paragraphs have independent scores");
@@ -595,6 +595,49 @@ void compactHeadingFold() {
     require(projection.toSource(projection.toDisplay(first)) == first, "A compressed heading gap preserves body offsets");
 }
 
+void openingRulesAndGapSteps() {
+    Document document;
+    StructureAnalysis analysis;
+    analysis.enabled = {false, false, false, true, false, true};
+    document.setStructureAnalysis(analysis);
+    document.reset(L"Short\nprintable continuation\n\n123 note\n\n 12345678X9 quite a long line with many words here\n\nabcdefghij1");
+    const auto& scores = document.structure().scores;
+    require(scores.size() == 4 && scores[0].weight == 0 && scores[1].weight == 2 &&
+        scores[2].weight == 1 && scores[3].weight == 1,
+        "Short applies only to one logical line and a digit must be in the first ten characters");
+
+    document.reset(L"A\n \n\nB\n\nC");
+    const auto step = [&](std::size_t paragraph, int direction, std::wstring_view expected) {
+        const auto target = document.paragraphStepTarget(paragraph, paragraph, direction);
+        require(target.has_value(), "A long gap is an available keyboard step");
+        const auto piece = document.fragments(std::array{document.structure().paragraphs[paragraph]});
+        const auto move = document.previewSplice(piece, *target, false, true, true);
+        require(move && move->snapshot.text == expected, "Stepping across a gap retains its original blank lines");
+        document.apply(move->snapshot);
+    };
+    step(1, -1, L"A\n\nB\n \n\nC");
+    step(1, 1, L"A\n \n\nB\n\nC");
+    step(1, 1, L"A\n \n\nC\n\nB");
+
+    document.reset(L"A\n\n\nB");
+    step(1, -1, L"A\n\nB\n\n\n");
+    step(1, 1, L"A\n\n\nB");
+
+    document.reset(L"A\n\n\nB");
+    step(0, 1, L"\n\nA\n\nB");
+    step(0, -1, L"A\n\n\nB");
+}
+
+void headingFoldKeepsShortLastParagraph() {
+    const std::wstring text = L"\u200b\n\t\nHEADER\n\n\nopening row\nhidden row\n\nfinal row\n\u00a0\n\t";
+    const auto rows = logicalRows(text);
+    const auto projected = projectCompactFolds(text, {{0, text.size()}}, rows, false);
+    require(projected.text == L"\u200b\n\t\nHEADER\n\nopening row\n( . . . )\nfinal row\n\u00a0\n\t",
+        "Retain the heading, body opening, short tail and all exterior trivial lines");
+    const auto final = text.find(L"final row");
+    require(projected.toSource(projected.toDisplay(final)) == final, "The retained tail preserves its source offset");
+}
+
 int main() {
     try {
         structure();
@@ -605,6 +648,8 @@ int main() {
         compactFoldLayout();
         viewHistoryAndMovedParagraphs();
         compactHeadingFold();
+        openingRulesAndGapSteps();
+        headingFoldKeepsShortLastParagraph();
         folds();
         foldedPrintLayout();
         reusePrintedRows();

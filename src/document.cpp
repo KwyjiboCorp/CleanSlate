@@ -428,6 +428,7 @@ void Document::updateStructure() {
     structure_.content = {text.size(), text.size()};
     std::set<std::size_t, std::greater<>> collectionLevels;
     std::vector<std::size_t> indents;
+    std::vector<bool> shortOpenings;
     std::optional<std::size_t> previous;
     for (std::size_t n = 0; n < lines_.size(); ++n) {
         const auto line = lines_[n];
@@ -444,7 +445,7 @@ void Document::updateStructure() {
             if (analysis_) {
                 const auto& rules = *analysis_;
                 Offset upper = 0, cased = 0, words = 0;
-                bool inWord = false;
+                bool inWord = false, number = false;
                 const auto& characters = characterTypes();
                 for (auto offset = first; offset < line.end; offset = nextGlyph(text, offset)) {
                     const auto unit = text[offset];
@@ -455,12 +456,20 @@ void Document::updateStructure() {
                     words += inText && !inWord;
                     inWord = inText;
                 }
+                for (auto offset = line.start, column = Offset{0}; column < 10 && offset < line.end;
+                    ++column, offset = nextGlyph(text, offset)) {
+                    if (characters.is(std::ctype_base::digit, text[offset])) {
+                        number = true;
+                        break;
+                    }
+                }
+                shortOpenings.push_back(words <= rules.shortWords);
                 const auto blanks = previous ? n - *previous - 2 : n ? n - 1 : 0;
                 const auto weight = [&](std::size_t factor, Offset value) {
                     return rules.enabled[factor] ? value * rules.multipliers[factor] : 0;
                 };
                 const auto firstWeight = weight(0, blanks) + weight(2, cased && upper * 100 >= cased * rules.uppercasePercent) +
-                    weight(3, words <= rules.shortWords) + weight(4, !previous ? rules.firstBonus : 0);
+                    weight(4, !previous ? rules.firstBonus : 0) + weight(5, number);
                 structure_.scores.push_back({firstWeight, 0, 0, indent});
             }
             if (previous) {
@@ -471,6 +480,7 @@ void Document::updateStructure() {
         } else {
             structure_.paragraphs.back().end = line.end;
             indents.back() = std::min(indents.back(), indent);
+            if (analysis_) shortOpenings.back() = false;
         }
         previous = n;
         structure_.content.end = line.end;
@@ -482,6 +492,7 @@ void Document::updateStructure() {
             auto& score = structure_.scores[n];
             score.indentation = indents[n];
             if (rules.enabled[1]) score.weight += indents[n] * rules.multipliers[1];
+            if (rules.enabled[3] && shortOpenings[n]) score.weight += rules.multipliers[3];
             score.rawOrder = score.weight / std::max(1u, rules.orderSize);
             score.order = rules.capEnabled ? std::min<Offset>(score.rawOrder, rules.cap) : score.rawOrder;
             if (score.order) collectionLevels.insert(score.order + 1);
@@ -716,6 +727,21 @@ std::wstring Document::fragmentText(std::span<const ParagraphFragment> pieces, b
     return assembleFragments(current_.text, pieces, combine, smart).text;
 }
 
+std::optional<Offset> Document::paragraphStepTarget(std::size_t first, std::size_t last, int direction) const {
+    const auto& paragraphs = structure_.paragraphs;
+    if (paragraphs.empty()) return std::nullopt;
+    if (direction < 0) {
+        if (first) return structure_.boundaries[first - 1].strength > 1 ? paragraphs[first - 1].end : paragraphs[first - 1].start;
+        if (lineAt(paragraphs.front().start).line >= 2) return 0;
+    } else {
+        if (last + 1 < paragraphs.size())
+            return structure_.boundaries[last].strength > 1 ? paragraphs[last + 1].start : paragraphs[last + 1].end;
+        const auto trailing = segment(current_.text, {paragraphs.back().end, current_.text.size()});
+        if (std::count(trailing.begin(), trailing.end(), L'\n') >= 3) return current_.text.size();
+    }
+    return std::nullopt;
+}
+
 std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFragment> pieces,
         Offset target, bool carrySeparator, bool combine, bool smart, bool joinPrevious, bool joinNext) const {
     const auto& text = current_.text;
@@ -729,10 +755,16 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
             const auto first = groupAt(paragraphs, cut.start);
             const auto last = groupAt(paragraphs, cut.end ? cut.end - 1 : cut.end);
             if (cut.start == paragraphs[first].start && cut.end == paragraphs[last].end) {
-                if (first) cut.start = paragraphs[first - 1].end;
-                else if (carrySeparator) cut.start = 0;
-                else if (last + 1 < paragraphs.size()) cut.end = paragraphs[last + 1].start;
-                if (carrySeparator) prefixes[&piece - pieces.data()] = {cut.start, piece.source.start};
+                if (carrySeparator) {
+                    cut.start = first ? paragraphs[first - 1].end : 0;
+                    prefixes[&piece - pieces.data()] = {cut.start, piece.source.start};
+                } else if (first && structure_.boundaries[first - 1].strength == 1) {
+                    cut.start = paragraphs[first - 1].end;
+                } else if (last + 1 < paragraphs.size()) {
+                    // A long gap belongs to its position. If both sides have
+                    // one, delete the body's line break and keep both runs.
+                    cut.end = structure_.boundaries[last].strength == 1 ? paragraphs[last + 1].start : cut.end + 1;
+                }
             }
         }
         removed.push_back(cut);
@@ -757,7 +789,8 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
     const auto append = [&](Range range) {
         if (!range.length()) return;
         if (padAfter) {
-            if (text[range.start] != L'\n') output += L"\n\n";
+            if (target == 0 && range.start == 0 && structure_.content.start > 0) output += L'\n';
+            else if (text[range.start] != L'\n') output += L"\n\n";
             padAfter = false;
         } else if (joinAfter) {
             joinAfter = false;
@@ -951,8 +984,8 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
         const auto end = rowAt(through);
         if (end - first <= 3) continue;
         auto opening = first;
-        if (paragraphs.size() > 1 && rowAt(paragraphs.front().end) - first <= 2 &&
-            rowAt(paragraphs[1].start) + 1 < end) {
+        const bool hasHeading = paragraphs.size() > 1 && rowAt(paragraphs.front().end) - first <= 2;
+        if (hasHeading) {
             const auto headingEnd = paragraphs.front().end;
             const auto second = paragraphs[1].start;
             result.text.append(segment(text, {copied, headingEnd}));
@@ -967,9 +1000,10 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
             opening = rowAt(second);
         }
         const auto lastParagraph = rowAt(paragraphs.back().start);
-        const bool twoTailRows = end - std::max(lastParagraph, opening + 1) > 1;
-        const auto penultimate = std::prev(end, twoTailRows ? 2 : 1);
         const auto last = std::prev(end);
+        const bool shareMarkerRow = end - std::max(lastParagraph, opening + 1) >= 2;
+        const auto penultimate = shareMarkerRow ? std::prev(last) : last;
+        const bool keepLast = opening < last;
         result.text.append(segment(text, {copied, opening->end}));
         const auto displayStart = result.text.size();
         result.text += L'\n';
@@ -982,31 +1016,41 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
             else result.text += L" [" + std::to_wstring(end - first - 3) + L" lines]";
         }
         const Range info{infoStart, result.text.size()};
-        result.text += L' ';
-        const auto prefix = result.text.size() - markerStart;
-        Offset column = 0;
-        auto retained = penultimate->start;
-        while (retained < penultimate->end && column < prefix) {
-            column += text[retained] == L'\t' ? 4 - column % 4 : 1;
-            retained = nextGlyph(text, retained);
-        }
-        if (retained > penultimate->start && retained < penultimate->end &&
-            !trivialCharacter(text[previousGlyph(text, retained)])) {
-            while (retained < penultimate->end && !trivialCharacter(text[retained])) {
+        auto retained = opening->end;
+        Range markerRow{markerStart, result.text.size()}, lastRow{};
+        if (shareMarkerRow) {
+            result.text += L' ';
+            const auto prefix = result.text.size() - markerStart;
+            Offset column = 0;
+            retained = penultimate->start;
+            while (retained < penultimate->end && column < prefix) {
+                column += text[retained] == L'\t' ? 4 - column % 4 : 1;
                 retained = nextGlyph(text, retained);
-                ++column;
             }
+            if (retained > penultimate->start && retained < penultimate->end &&
+                !trivialCharacter(text[previousGlyph(text, retained)])) {
+                while (retained < penultimate->end && !trivialCharacter(text[retained])) {
+                    retained = nextGlyph(text, retained);
+                    ++column;
+                }
+            }
+            while (retained < penultimate->end && trivialCharacter(text[retained])) {
+                column += text[retained] == L'\t' ? 4 - column % 4 : 1;
+                retained = nextGlyph(text, retained);
+            }
+            if (retained < penultimate->end && column > prefix) result.text.append(column - prefix, L' ');
+            markerRow.end = result.text.size() + penultimate->end - retained;
+        } else if (keepLast) {
+            result.text += L'\n';
+            retained = last->start;
         }
-        while (retained < penultimate->end && trivialCharacter(text[retained])) {
-            column += text[retained] == L'\t' ? 4 - column % 4 : 1;
-            retained = nextGlyph(text, retained);
-        }
-        if (retained < penultimate->end && column > prefix) result.text.append(column - prefix, L' ');
         const auto displayEnd = result.text.size();
-        const auto tail = [&](Offset source) { return displayEnd + source - retained; };
+        if (keepLast) {
+            const auto tail = [&](Offset source) { return displayEnd + source - retained; };
+            lastRow = {tail(last->start), tail(last->end)};
+        }
         result.folds.push_back({{opening->end, retained}, {displayStart, displayEnd}, section.start,
-            marker, info, {markerStart, tail(penultimate->end)}, twoTailRows ? Range{tail(last->start), tail(last->end)} : Range{},
-            section.end, opening->start, through});
+            marker, info, markerRow, lastRow, section.end, opening->start, through});
         copied = retained;
         hiddenThrough = section.end;
     }

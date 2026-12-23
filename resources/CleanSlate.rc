@@ -4,8 +4,8 @@
 IDI_CLEANSLATE ICON "CleanSlate.ico"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,1,0
-PRODUCTVERSION 0,6,1,0
+FILEVERSION 0,6,2,0
+PRODUCTVERSION 0,6,2,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.1"
+            VALUE "FileVersion", "0.6.2"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.1"
+            VALUE "ProductVersion", "0.6.2"
         END
     END
     BLOCK "VarFileInfo"
@@ -91,7 +91,7 @@ BEGIN
     EDITTEXT 1037, 166, 79, 35, 13, ES_NUMBER | WS_TABSTOP
     AUTOCHECKBOX "Uppercase opening line", 1033, 16, 100, 137, 12
     EDITTEXT 1038, 166, 99, 35, 13, ES_NUMBER | WS_TABSTOP
-    AUTOCHECKBOX "Short opening line", 1034, 16, 120, 137, 12
+    AUTOCHECKBOX "Short single-line paragraph", 1034, 16, 120, 137, 12
     EDITTEXT 1039, 166, 119, 35, 13, ES_NUMBER | WS_TABSTOP
     AUTOCHECKBOX "First paragraph bonus", 1035, 16, 140, 137, 12
     EDITTEXT 1040, 166, 139, 35, 13, ES_NUMBER | WS_TABSTOP
@@ -101,10 +101,12 @@ BEGIN
     EDITTEXT IDC_SHORT_WORDS, 337, 119, 37, 13, ES_NUMBER | WS_TABSTOP
     LTEXT "Bonus points", 1305, 220, 141, 109, 11
     EDITTEXT IDC_FIRST_BONUS, 337, 139, 37, 13, ES_NUMBER | WS_TABSTOP
-    LTEXT "Hierarchy order size", 1306, 16, 168, 139, 11
-    EDITTEXT IDC_ORDER_SIZE, 166, 166, 35, 13, ES_NUMBER | WS_TABSTOP
-    AUTOCHECKBOX "Cap functional order", IDC_CAP_ENABLED, 220, 167, 107, 12
-    EDITTEXT IDC_ORDER_CAP, 337, 166, 37, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Number in first 10 characters", IDC_OPENING_NUMBER, 16, 160, 143, 12
+    EDITTEXT IDC_NUMBER_MULTIPLIER, 166, 159, 35, 13, ES_NUMBER | WS_TABSTOP
+    LTEXT "Hierarchy order size", 1306, 16, 188, 139, 11
+    EDITTEXT IDC_ORDER_SIZE, 166, 186, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Cap functional order", IDC_CAP_ENABLED, 220, 187, 107, 12
+    EDITTEXT IDC_ORDER_CAP, 337, 186, 37, 13, ES_NUMBER | WS_TABSTOP
     GROUPBOX "Workflow", 1307, 7, 219, 380, 83
     AUTOCHECKBOX "Combine partial paragraphs", IDC_COMBINE_PARTIAL, 16, 235, 169, 12
     AUTOCHECKBOX "Smart in-line merger", IDC_SMART_MERGE, 16, 255, 169, 12
@@ -112,6 +114,7 @@ BEGIN
     AUTOCHECKBOX "Show edited paragraph count", IDC_EDITED_PARAGRAPHS, 193, 255, 179, 12
     LTEXT "Collapse drag above workspace height (%)", 1308, 16, 275, 187, 12
     EDITTEXT IDC_DRAG_COLLAPSE, 209, 272, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTO3STATE "Order and score (shaded for handle hover)", IDC_HIERARCHY_SCORE, 193, 288, 187, 12
     DEFPUSHBUTTON "Save", IDOK, 278, 352, 51, 14
     PUSHBUTTON "Cancel", IDCANCEL, 335, 352, 51, 14
 END

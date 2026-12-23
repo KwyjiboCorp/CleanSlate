@@ -786,8 +786,9 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         if (const auto handle = handleAt(point)) {
             if (drag_) finishDrag(false);
-            if (alt || (wParam & (MK_CONTROL | MK_SHIFT))) beginDrag(*handle, point, wParam);
-            else toggleFoldAt(handleKey(*handle));
+            const bool selecting = alt || (wParam & (MK_CONTROL | MK_SHIFT)) ||
+                (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000);
+            if (!selecting) toggleFoldAt(handleKey(*handle));
         } else {
             selectionGesture_ = historyView();
             if (alt) { clickPage(point, wParam); return 0; }
@@ -1120,6 +1121,7 @@ std::optional<Editor::Handle> Editor::handleAt(POINT point) const {
 }
 
 void Editor::repaintHandles() {
+    if (settings_.hierarchyScore != CountVisibility::hidden) updateIndicators();
     const auto invalidate = [&](std::size_t index) {
         for (const bool higher : {false, true}) {
             auto area = gutter(index, higher);
@@ -1132,8 +1134,10 @@ void Editor::repaintHandles() {
         for (auto i = firstVisiblePage(spread_); i < pages().size() && pageRect(i).top < canvasHeight_; ++i) invalidate(i);
     } else invalidate(0);
     for (const auto horizontal : {false, true}) {
-        const auto track = scrollbar(horizontal).track;
-        if (!IsRectEmpty(&track)) InvalidateRect(workspace_, &track, FALSE);
+        auto track = scrollbar(horizontal).track;
+        if (IsRectEmpty(&track)) continue;
+        if (!horizontal) track.left -= scale(2);
+        InvalidateRect(workspace_, &track, FALSE);
     }
 }
 

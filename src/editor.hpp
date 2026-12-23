@@ -319,6 +319,7 @@ private:
     int rollFrom_{};
     ULONGLONG rollStarted_{};
 
+    struct CanvasRow { Range text; POINT origin; bool hyphen{}; };
     struct Drag {
         struct RowMotion {
             Range text;
@@ -377,6 +378,7 @@ private:
         std::optional<MovePreview> preview;
         Projection view;
         std::optional<Projection> floatingView;
+        std::vector<CanvasRow> settledRows;
         ULONGLONG transition{};
         ULONGLONG snapStarted{};
     };
@@ -577,6 +579,7 @@ private:
     std::optional<SectionKey> foldedKey(const Projection::Fold& fold) const;
     std::optional<SectionKey> foldedKey(Range section) const;
     void openFoldMenu(POINT point);
+    std::optional<SectionKey> outerFoldAt(Offset source) const;
     void toggleFoldAt(SectionKey key);
     bool canFold(Range section) const;
     struct Handle { std::size_t paragraph, page; bool higher; RECT icon; };
@@ -643,7 +646,6 @@ private:
     void rebuildDrag(bool compact);
     bool refreshDragModifiers();
     void completeDrag();
-    struct CanvasRow { Range text; POINT origin; bool hyphen{}; };
     std::vector<CanvasRow> canvasRows(std::wstring_view source, const Projection& projection,
                                      const std::vector<Page>& pages, const Spread& spread) const;
     POINT rowPoint(const std::vector<CanvasRow>& rows, Offset offset) const;

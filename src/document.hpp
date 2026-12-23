@@ -33,12 +33,12 @@ struct SectionKey {
     friend bool operator==(const SectionKey&, const SectionKey&) = default;
 };
 
-enum class StructureFactor { blanks, indentation, uppercase, shortLine, firstParagraph, count };
+enum class StructureFactor { blanks, indentation, uppercase, shortLine, firstParagraph, openingNumber, count };
 inline constexpr auto structureFactorCount = static_cast<std::size_t>(StructureFactor::count);
 
 struct StructureAnalysis {
-    std::array<bool, structureFactorCount> enabled{true, true, true, true, true};
-    std::array<unsigned, structureFactorCount> multipliers{1, 1, 1, 1, 1};
+    std::array<bool, structureFactorCount> enabled{true, true, true, true, true, true};
+    std::array<unsigned, structureFactorCount> multipliers{1, 1, 1, 1, 1, 1};
     unsigned uppercasePercent{66};
     unsigned shortWords{8};
     unsigned firstBonus{3};
@@ -148,6 +148,7 @@ public:
     [[nodiscard]] std::vector<ParagraphFragment> fragments(std::span<const Range> ranges,
         std::span<const Range> rectangular = {}) const;
     [[nodiscard]] std::wstring fragmentText(std::span<const ParagraphFragment> pieces, bool combine, bool smart) const;
+    [[nodiscard]] std::optional<Offset> paragraphStepTarget(std::size_t first, std::size_t last, int direction) const;
     [[nodiscard]] std::optional<MovePreview> previewSplice(std::span<const ParagraphFragment> pieces,
         Offset target, bool carrySeparator, bool combine, bool smart, bool joinPrevious = false,
         bool joinNext = false) const;

@@ -221,8 +221,13 @@ std::optional<StructureAnalysis> readAnalysisRules(std::wistream& data) {
     StructureAnalysis parsed;
     data >> parsed.uppercasePercent >> parsed.shortWords >> parsed.firstBonus >> parsed.orderSize >>
         parsed.cap >> parsed.capEnabled;
-    for (std::size_t n = 0; n < structureFactorCount; ++n) data >> parsed.enabled[n] >> parsed.multipliers[n];
+    for (std::size_t n = 0; n + 1 < structureFactorCount; ++n) data >> parsed.enabled[n] >> parsed.multipliers[n];
     if (!data) return {};
+    // Older INI files stop after the original five factors.
+    if (!(data >> parsed.enabled.back() >> parsed.multipliers.back())) {
+        parsed.enabled.back() = parsed.enabled[2];
+        parsed.multipliers.back() = 1;
+    }
     parsed.uppercasePercent = std::min(parsed.uppercasePercent, 100u);
     parsed.shortWords = std::clamp(parsed.shortWords, 1u, 1000u);
     parsed.firstBonus = std::min(parsed.firstBonus, 1000u);
@@ -242,8 +247,8 @@ void writeAnalysisRules(std::wostream& line, const StructureAnalysis& rules) {
 
 Settings::Settings() {
     StructureAnalysis blanks, headings;
-    blanks.enabled = {true, false, false, false, false};
-    headings.enabled = {true, false, true, true, true};
+    blanks.enabled = {true, false, false, false, false, false};
+    headings.enabled = {true, false, true, true, true, true};
     headings.multipliers[2] = 2;
     analysisPresets = {{L"Balanced", {}}, {L"Blank lines", blanks}, {L"Headings", headings}};
     for (std::size_t i = 0; i < commands.size(); ++i) keys[i] = commands[i].shortcut;
@@ -294,6 +299,8 @@ Settings Settings::load(const std::filesystem::path& path) {
         else if (name == L"SmartInlineMerger") settings.workflow.smartMerge = value != L"Off";
         else if (name == L"HiddenSectionInfo") settings.workflow.hiddenInfo = value == L"On";
         else if (name == L"EditedParagraphs") settings.workflow.changedParagraphs = value == L"On";
+        else if (name == L"HierarchyScore") settings.hierarchyScore = value == L"Off" ? CountVisibility::hidden :
+            value == L"Always" ? CountVisibility::always : CountVisibility::selection;
         else if (name == L"DragCollapsePercent")
             settings.workflow.dragCollapsePercent = static_cast<int>(std::clamp(std::wcstol(value.c_str(), nullptr, 10), 1L, 100L));
         else if (name == L"AnalysisPreset") {
@@ -394,6 +401,8 @@ bool Settings::save(const std::filesystem::path& path) const {
             selectionCounts[i] == CountVisibility::always ? L"Always" : L"Selection";
         changes += std::wstring(selectionKeys[i]) + L"=" + value + L"\r\n";
     }
+    if (hierarchyScore == CountVisibility::hidden) changes += L"HierarchyScore=Off\r\n";
+    else if (hierarchyScore == CountVisibility::always) changes += L"HierarchyScore=Always\r\n";
     if (!workflow.combinePartial) changes += L"CombinePartialParagraphs=Off\r\n";
     if (!workflow.smartMerge) changes += L"SmartInlineMerger=Off\r\n";
     if (workflow.hiddenInfo) changes += L"HiddenSectionInfo=On\r\n";

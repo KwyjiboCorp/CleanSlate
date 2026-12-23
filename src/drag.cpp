@@ -183,6 +183,7 @@ void Editor::rebuildDrag(bool compact) {
         drag.dropOffsets.push_back(offset);
     };
     if (!drag.higherHandle) {
+        if (document_.lineAt(structure.content.start).line >= 2) add(0, false);
         add(structure.content.start, false);
         for (std::size_t n = 0; n < structure.boundaries.size(); ++n) {
             const auto& gap = structure.boundaries[n];
@@ -193,6 +194,8 @@ void Editor::rebuildDrag(bool compact) {
         for (auto paragraph : structure.paragraphs) add(paragraph.end, true);
     }
     add(structure.content.end, true);
+    if (!drag.higherHandle && document_.paragraphStepTarget(0, structure.paragraphs.size() - 1, 1))
+        add(document_.text().size(), false);
     drag.rows.clear();
     const auto displayedPiece = [&](const ParagraphFragment& part) {
         return Range{drag.view.toDisplay(part.source.start), drag.view.toDisplay(part.source.end)};
@@ -261,6 +264,7 @@ void Editor::retargetDrag(std::size_t destination) {
     Projection after;
     drag.snapTo = drag.heldOrigin;
     drag.placeholders.clear();
+    drag.settledRows.clear();
     if (drag.preview) {
         const auto text = std::wstring_view(drag.preview->snapshot.text);
         auto printed = settings_.paged ? makePages(text) : std::vector<Page>{};
@@ -319,7 +323,17 @@ void Editor::retargetDrag(std::size_t destination) {
         row.target = target.y;
         row.targetX = target.x;
     }
-    if (drag.preview) drag.floatingView = std::move(after);
+    if (drag.preview) {
+        const auto inserted = drag.preview->selectionRanges.front();
+        const Range target{after.toDisplay(inserted.start), after.toDisplay(inserted.end)};
+        std::erase_if(positions, [&](const CanvasRow& row) {
+            return target.start <= row.text.start && row.text.start < target.end;
+        });
+        std::stable_sort(positions.begin(), positions.end(),
+            [](const CanvasRow& left, const CanvasRow& right) { return left.origin.y < right.origin.y; });
+        drag.settledRows = std::move(positions);
+        drag.floatingView = std::move(after);
+    }
     else {
         drag.floatingView.reset();
         drag.floatingRows = drag.sourceFloatingRows;
@@ -466,6 +480,21 @@ void Editor::drawDrag(HDC dc, bool drawFloating) {
         for (auto slot : drag.placeholders) {
             OffsetRect(&slot, -scroll.x, -scroll.y);
             roundRect(dc, slot, scale(8), settings_.paged ? palette().line : palette().hover);
+        }
+        if (drag.floatingView && progress >= 1.0) {
+            const auto first = std::lower_bound(drag.settledRows.begin(), drag.settledRows.end(), scroll.y - pitch + 1,
+                [](const CanvasRow& row, int y) { return row.origin.y < y; });
+            for (auto row = first; row != drag.settledRows.end() && row->origin.y < scroll.y + workspaceHeight_; ++row) {
+                SetTextColor(dc, palette().ink);
+                drawProjectedRow(dc, *drag.floatingView, row->text, row->origin.x - scroll.x,
+                    row->origin.y - scroll.y, pitch, {}, row->hyphen);
+            }
+            RestoreDC(dc, saved);
+            return;
+        }
+        for (auto slot : drag.placeholders) {
+            OffsetRect(&slot, -scroll.x, -scroll.y);
+            ExcludeClipRect(dc, slot.left, slot.top, slot.right, slot.bottom);
         }
         const auto draw = [&](const Drag::RowMotion& row) {
             const auto part = std::lower_bound(held.begin(), held.end(), row.text.start,

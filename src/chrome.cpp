@@ -340,10 +340,29 @@ void Editor::renderStatus() {
     const auto caret = selectionBackward_ ? range.start : range.end;
     const auto [line, column] = document_.lineAt(caret);
     auto position = L"Ln " + std::to_wstring(line + 1) + L", Col " + std::to_wstring(column + 1);
-    const auto level = sectionCycle_ ? L"Order " + std::to_wstring(document_.structure().sectionOrder(*sectionCycle_)) : std::wstring{};
-    if (!level.empty()) position += L"     " + level;
     std::wstring counts, compact;
     const auto chosen = hasSelection();
+    const auto& structure = document_.structure();
+    if (settings_.hierarchyScore != CountVisibility::hidden && !structure.scores.empty()) {
+        POINT pointer{};
+        GetCursorPos(&pointer);
+        ScreenToClient(workspace_, &pointer);
+        const auto hovered = handleAt(pointer);
+        std::optional<SectionKey> key;
+        if (hovered) key = handleKey(*hovered);
+        else if (settings_.hierarchyScore == CountVisibility::always) {
+            const auto first = chosen && !selectedRanges_.empty() ? std::min_element(selectedRanges_.begin(), selectedRanges_.end(),
+                [](Range a, Range b) { return a.start < b.start; })->start : chosen ? range.start : caret;
+            auto n = groupAt(structure.paragraphs, first);
+            if (chosen && n + 1 < structure.paragraphs.size() && structure.paragraphs[n].end <= first) ++n;
+            key = sectionCycle_ && sectionCycle_->start == structure.paragraphs[n].start ?
+                *sectionCycle_ : SectionKey{structure.paragraphs[n].start, 1};
+        }
+        if (key) {
+            const auto& score = structure.scores[groupAt(structure.paragraphs, key->start)];
+            position += L"     " + std::to_wstring(structure.sectionOrder(*key)) + L" (" + std::to_wstring(score.weight) + L")";
+        }
+    }
     const auto countedRange = chosen ? range : Range{0, document_.text().size()};
     const auto visible = [&](SelectionCount kind) {
         const auto mode = settings_.selectionCounts[static_cast<std::size_t>(kind)];
