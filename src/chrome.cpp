@@ -340,7 +340,7 @@ void Editor::renderStatus() {
     const auto caret = selectionBackward_ ? range.start : range.end;
     const auto [line, column] = document_.lineAt(caret);
     auto position = L"Ln " + std::to_wstring(line + 1) + L", Col " + std::to_wstring(column + 1);
-    std::wstring counts, compact;
+    std::wstring counts, compact, hierarchy;
     const auto chosen = hasSelection();
     const auto& structure = document_.structure();
     if (settings_.hierarchyScore != CountVisibility::hidden && !structure.scores.empty()) {
@@ -360,7 +360,7 @@ void Editor::renderStatus() {
         }
         if (key) {
             const auto& score = structure.scores[groupAt(structure.paragraphs, key->start)];
-            position += L"     " + std::to_wstring(structure.sectionOrder(*key)) + L" (" + std::to_wstring(score.weight) + L")";
+            hierarchy = std::to_wstring(structure.sectionOrder(*key)) + L" (" + std::to_wstring(score.weight) + L")";
         }
     }
     const auto countedRange = chosen ? range : Range{0, document_.text().size()};
@@ -425,21 +425,22 @@ void Editor::renderStatus() {
         }
         if (document_.dirty() && editedCount_) add(editedCount_, L"paragraph", L" ¶", true);
     }
+    if (!hierarchy.empty()) position += L"     " + hierarchy;
     if (!counts.empty()) position += L"     " + counts;
     const auto button = statusButton();
     const auto track = zoomTrack();
     const auto reset = zoomReset();
     const auto formatRight = zoomStep(false).left - scale(9);
     const auto formatWidth = formatRight > scale(counts.empty() ? 240 : 510) ? scale(104) : 0;
-    if (!counts.empty()) {
+    if (!counts.empty() || !hierarchy.empty()) {
         const auto fits = [&](const std::wstring& string) {
             SIZE size{};
             GetTextExtentPoint32W(dc, string.data(), static_cast<int>(string.size()), &size);
             return size.cx <= formatRight - formatWidth - scale(14);
         };
-        if (!level.empty()) {
-            counts = level + L"   " + counts;
-            compact = level + L"  " + compact;
+        if (!hierarchy.empty()) {
+            counts = counts.empty() ? hierarchy : hierarchy + L"   " + counts;
+            compact = compact.empty() ? hierarchy : hierarchy + L"  " + compact;
         }
         if (!fits(position)) position = fits(counts) ? counts : compact;
     }
