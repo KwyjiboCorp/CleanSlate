@@ -661,6 +661,7 @@ void Editor::openWrapMenu(POINT point) {
     addMenuItem(menu, wrapAdjust, L"Adjust to workspace", true, settings_.wrapSnap == WrapSnap::adjust);
     addMenuItem(menu, wrapAlways, L"Always snap", true, settings_.wrapSnap == WrapSnap::always);
     addMenuItem(menu, wrapNever, L"Never snap", true, settings_.wrapSnap == WrapSnap::never);
+    addMenuItem(menu, wrapPageWidth, L"Snap to page width", true, settings_.wrapSnap == WrapSnap::pageWidth);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     addMenuItem(menu, wrapToggle, L"Enable line wrapping", true, settings_.wrap);
     for (const auto action : {Action::liquifyAll, Action::bakeAll}) {

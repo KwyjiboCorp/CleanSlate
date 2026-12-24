@@ -53,7 +53,7 @@ enum class HeaderPart { none, menu, theme, pin, minimize, maximize, close, capti
 enum SectionCommand : UINT { hideSection = 5000, showSection, copySection, cutSection, pasteSection, removeSection, liquifySection, cutPlaceSection };
 enum WindowCommand : UINT { restoreWindow = 5100, moveWindow, sizeWindow, minimizeWindow,
     maximizeWindow, closeWindow, pinWindow, toggleTheme, followTheme, toggleCleanMode };
-enum WrapCommand : UINT { wrapAdjust = 5300, wrapAlways, wrapNever, wrapToggle, toolsSubmenu };
+enum WrapCommand : UINT { wrapAdjust = 5300, wrapAlways, wrapNever, wrapPageWidth, wrapToggle, toolsSubmenu };
 enum DisplayCommand : UINT { signsHidden = 5400, signsSelection, signsAlways, signsMenu };
 enum PlacementCommand : UINT { placementFill = 5200, placementOverlap, placementObscure, placementApply, placementCancel };
 
@@ -368,6 +368,7 @@ private:
         int placeholderHeight{};
         int floatingWidth{};
         std::vector<RECT> placeholders;
+        std::vector<RECT> blockedDropBands;
         std::vector<Range> groups;
         std::vector<POINT> targets;
         std::vector<RowMotion> rows;
@@ -472,6 +473,8 @@ private:
     int wrapColumns() const;
     int storedWrapColumns() const;
     int wrapGuideEdge() const;
+    int wrapTextEdge() const;
+    std::vector<WrappedLine> plainWrappedRows(std::wstring_view text, std::span<const Range> lines) const;
     bool wrapSnapped() const;
     void openWrapMenu(POINT point);
     void applyWrapCommand(UINT command);
@@ -561,6 +564,7 @@ private:
     void renderWorkspace();
     void drawPage(HDC dc, std::size_t index, const Page& page);
     void drawPlainPageBreaks(HDC dc);
+    void drawFoldBlocks(HDC dc, const RECT& body, const Page* page);
     void drawRows(HDC dc, const RECT& body, std::size_t count, const Page* page);
     RECT caretBox() const;
     void drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,

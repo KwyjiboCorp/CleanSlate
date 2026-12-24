@@ -26,12 +26,7 @@ std::optional<SectionKey> Editor::foldedKey(Range section) const {
 }
 
 std::optional<SectionKey> Editor::outerFoldAt(Offset source) const {
-    // The projected markers represent only the outermost visible folds.
-    for (const auto& fold : projection_.folds) {
-        if (fold.section > source) break;
-        if (fold.marker.length() && fold.section <= source && source < fold.sectionEnd)
-            return foldedKey(fold);
-    }
+    if (const auto* fold = projection_.foldCovering(source)) return foldedKey(*fold);
     return {};
 }
 
@@ -51,7 +46,7 @@ std::vector<Range> Editor::apparentRows(std::wstring_view text, const std::vecto
         for (const auto& page : pages)
             for (const auto& row : page.rows) rows.push_back(row.source);
     } else {
-        for (const auto& row : wrapLines(text, logicalRows(text), wrapColumns())) rows.push_back(row.source);
+        for (const auto& row : plainWrappedRows(text, logicalRows(text))) rows.push_back(row.source);
     }
     return rows;
 }
@@ -67,6 +62,7 @@ const std::vector<Page>& Editor::printedPages() {
 void Editor::refreshProjection() {
     if (projectionRevision_ == document_.revision()) return;
     const auto* printed = settings_.paged ? &printedPages() : nullptr;
+    if (!settings_.paged && settings_.wrap && settings_.wrapSnap == WrapSnap::pageWidth) printedPages();
     if (folded_.empty()) projection_ = {document_.text(), {}};
     else {
         const auto rows = apparentRows(document_.text(), printed);

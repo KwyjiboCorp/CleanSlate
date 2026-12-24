@@ -6,18 +6,32 @@
 
 namespace slate {
 
+std::vector<WrappedLine> Editor::plainWrappedRows(std::wstring_view text, std::span<const Range> lines) const {
+    if (settings_.wrapSnap != WrapSnap::pageWidth)
+        return wrapLines(text, lines, settings_.wrap ? wrapColumns() : storedWrapColumns());
+    const bool cached = text.data() == document_.text().data() && text.size() == document_.text().size() &&
+        printRevision_ == document_.revision();
+    const auto fresh = cached ? std::vector<Page>{} : makePages(text);
+    const auto& sheets = cached ? printed_ : fresh;
+    std::vector<WrappedLine> wrapped;
+    for (const auto& page : sheets)
+        for (const auto& row : page.rows) wrapped.push_back({row.source});
+    return wrapped;
+}
+
 Editor::PlainLayout Editor::makePlainLayout(std::wstring_view text, std::span<const Range> lines) const {
     PlainLayout layout;
     if (settings_.wrap) {
         layout.columns = wrapColumns();
-        const auto wrapped = wrapLines(text, lines, layout.columns);
+        const auto wrapped = plainWrappedRows(text, lines);
         layout.rows.reserve(wrapped.size());
         layout.hyphens.reserve(wrapped.size());
         for (const auto& [source, hyphen] : wrapped) {
             layout.rows.push_back(source);
             layout.hyphens.push_back(hyphen);
         }
-        layout.width = layout.columns * std::max(1, asciiAdvance_);
+        layout.width = settings_.wrapSnap == WrapSnap::pageWidth ? paperWidth - 2 * paperMargin :
+            layout.columns * std::max(1, asciiAdvance_);
         return layout;
     }
 
@@ -46,7 +60,7 @@ Editor::PlainLayout Editor::makePlainLayout(std::wstring_view text, std::span<co
 
 void Editor::updatePlainLayout() {
     if (projection_.folds.empty()) {
-        plain_ = makePlainLayout(projection_.text, document_.lines());
+        plain_ = makePlainLayout(document_.text(), document_.lines());
         return;
     }
     const auto source = apparentRows(document_.text());
@@ -54,8 +68,9 @@ void Editor::updatePlainLayout() {
     plain_.rows = compactRows(source, projection_);
     if (settings_.wrap) {
         plain_.columns = wrapColumns();
-        plain_.width = plain_.columns * std::max(1, asciiAdvance_);
-        const auto wrapped = wrapLines(document_.text(), document_.lines(), plain_.columns);
+        plain_.width = settings_.wrapSnap == WrapSnap::pageWidth ? paperWidth - 2 * paperMargin :
+            plain_.columns * std::max(1, asciiAdvance_);
+        const auto wrapped = plainWrappedRows(document_.text(), document_.lines());
         plain_.hyphens.resize(plain_.rows.size());
         for (std::size_t n = 0; n < plain_.rows.size(); ++n) {
             const auto& row = plain_.rows[n];
@@ -79,20 +94,30 @@ int Editor::storedWrapColumns() const {
 bool Editor::wrapSnapped() const {
     if (zoomWrapColumns_) return false;
     if (settings_.wrapSnap == WrapSnap::always) return true;
-    if (settings_.wrapSnap == WrapSnap::never) return false;
+    if (settings_.wrapSnap == WrapSnap::never || settings_.wrapSnap == WrapSnap::pageWidth) return false;
     const auto stored = plainBody().left + viewportScroll_.x +
         pageUnit(storedWrapColumns() * std::max(1, asciiAdvance_)) + scale(gutterWidth);
     return stored > canvasWidth_ - scale(settings_.wrapPadding);
 }
 
 int Editor::wrapGuideEdge() const {
+    if (settings_.wrapSnap == WrapSnap::pageWidth)
+        return plainBody().left + pageUnit(paperWidth - 2 * paperMargin) + scale(gutterWidth);
     if (!wrapSnapped())
         return plainBody().left + pageUnit(zoomWrapColumns_.value_or(storedWrapColumns()) * std::max(1, asciiAdvance_)) + scale(gutterWidth);
     const auto first = plainBody().left + viewportScroll_.x + pageUnit(std::max(1, asciiAdvance_)) + scale(gutterWidth);
     return std::max<int>(first, canvasWidth_ - scale(std::max(settings_.wrapPadding, settings_.wrapSnapOffset)));
 }
 
+int Editor::wrapTextEdge() const {
+    const auto guide = wrapGuideEdge() - scale(gutterWidth);
+    return settings_.wrapSnap == WrapSnap::pageWidth ? guide :
+        std::min<int>(guide, plainBody().left + pageUnit(wrapColumns() * std::max(1, asciiAdvance_)));
+}
+
 int Editor::wrapColumns() const {
+    if (settings_.wrapSnap == WrapSnap::pageWidth)
+        return std::max(1, (paperWidth - 2 * paperMargin) / std::max(1, asciiWidths_[L' ']));
     if (zoomWrapColumns_) return *zoomWrapColumns_;
     if (!wrapSnapped()) return storedWrapColumns();
     const auto width = wrapGuideEdge() - (plainBody().left + viewportScroll_.x) - scale(gutterWidth);
@@ -106,6 +131,7 @@ RECT Editor::wrapGrip() const {
 }
 
 void Editor::moveWrapGrip(POINT point) {
+    if (settings_.wrapSnap == WrapSnap::pageWidth) return;
     const auto selected = document_.selection();
     const auto caret = selectionBackward_ ? selected.start : selected.end;
     const auto anchor = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(caret);

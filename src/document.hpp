@@ -33,19 +33,21 @@ struct SectionKey {
     friend bool operator==(const SectionKey&, const SectionKey&) = default;
 };
 
-enum class StructureFactor { blanks, indentation, uppercase, shortLine, firstParagraph, openingNumber, count };
+enum class StructureFactor { blanks, indentation, uppercase, shortLine, firstParagraph, openingNumber, followingBlanks, count };
 inline constexpr auto structureFactorCount = static_cast<std::size_t>(StructureFactor::count);
 
 struct StructureAnalysis {
-    std::array<bool, structureFactorCount> enabled{true, true, true, true, true, true};
-    std::array<int, structureFactorCount> multipliers{10, 10, 10, 10, 10, 10}; // Tenths of a point.
+    std::array<bool, structureFactorCount> enabled{true, true, true, true, true, true, true};
+    std::array<int, structureFactorCount> multipliers{10, -10, 7, 7, 10, 7, 3}; // Tenths of a point.
     unsigned uppercasePercent{66};
-    unsigned shortWords{8};
+    unsigned shortWords{10};
     unsigned numberCharacters{10};
     unsigned firstBonus{3};
     unsigned orderSize{1};
     unsigned cap{5};
     bool capEnabled{};
+    std::array<int, 2> blankCaps{30, 30}; // Preceding, following, in tenths of a point.
+    std::array<bool, 2> blankCapEnabled{true, true};
     friend bool operator==(const StructureAnalysis&, const StructureAnalysis&) = default;
 };
 
@@ -127,6 +129,7 @@ public:
     struct SelectionStats { std::size_t characters, words, lines, paragraphs; };
     [[nodiscard]] SelectionStats selectionStats() const;
     [[nodiscard]] const std::vector<Range>& lines() const { return lines_; }
+    [[nodiscard]] const std::vector<Offset>& pageBreaks() const { return pageBreaks_; }
     [[nodiscard]] bool canUndo() const { return !undo_.empty(); }
     [[nodiscard]] bool canRedo() const { return !redo_.empty(); }
 
@@ -160,6 +163,7 @@ private:
     StructureAnalysis analysis_;
     Structure structure_;
     std::vector<Range> lines_;
+    std::vector<Offset> pageBreaks_;
     std::size_t revision_{};
     bool dirty_{};
     struct Patch { Offset start, length; std::wstring text; };
@@ -189,6 +193,10 @@ struct Change {
 };
 [[nodiscard]] Change difference(std::wstring_view before, std::wstring_view after, Range oldSelection, Offset caret);
 
+inline constexpr wchar_t pageBreakCharacter = L'\f';
+inline constexpr std::wstring_view hardLineBreaks = L"\n\f";
+constexpr bool hardLineBreak(wchar_t unit) { return unit == L'\n' || unit == pageBreakCharacter; }
+
 inline constexpr int paperWidth = 816;
 inline constexpr int paperHeight = 1056;
 inline constexpr int paperMargin = 96;
@@ -216,6 +224,7 @@ struct Projection {
     std::vector<Fold> folds;
     [[nodiscard]] Offset toSource(Offset display) const;
     [[nodiscard]] Offset toDisplay(Offset source) const;
+    [[nodiscard]] const Fold* foldCovering(Offset source) const;
 };
 
 [[nodiscard]] Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sections,

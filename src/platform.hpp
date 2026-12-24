@@ -38,7 +38,7 @@ struct Command {
 };
 extern const std::array<Command, actionCount> commands;
 
-enum class WrapSnap { adjust, always, never };
+enum class WrapSnap { adjust, always, never, pageWidth };
 inline constexpr int defaultWrapPadding = 12;
 
 enum class HeaderAnimation { gradual, fade, slide };
@@ -67,6 +67,7 @@ struct WorkflowSettings {
     bool hiddenInfo{};
     bool changedParagraphs{};
     int dragCollapsePercent{60};
+    bool hiddenBlock{true};
 };
 
 struct AnalysisPreset {
@@ -78,13 +79,13 @@ struct AnalysisPreset {
 enum class SoftBreakSpace { nonBreaking, zeroWidth, regular };
 
 struct Settings {
-    bool dark{};
+    bool dark{true};
     bool systemTheme{};
     bool paged{};
-    bool wrap{};
+    bool wrap{true};
     bool plainPageBreaks{};
     SoftBreakSpace softBreakSpace{SoftBreakSpace::nonBreaking};
-    CountVisibility formattingSigns{CountVisibility::selection};
+    CountVisibility formattingSigns{CountVisibility::hidden};
     int wrapColumns{};
     WrapSnap wrapSnap{WrapSnap::adjust};
     int wrapPadding{defaultWrapPadding};

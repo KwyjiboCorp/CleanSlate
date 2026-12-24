@@ -34,6 +34,8 @@ void breakRuns() {
     StructureAnalysis rules;
     rules.enabled = {true, false, false, false, false, false};
     document.setStructureAnalysis(rules);
+    rules.blankCapEnabled.fill(false);
+    document.setStructureAnalysis(rules);
     document.reset(L"One" + std::wstring(50'000, L'\n') + L"Two");
     require(document.structure().levelCount() == 49'999, "Long separator runs retain their exact levels");
     const auto& blocks = document.structure().paragraphs;
@@ -192,6 +194,7 @@ void indentationAndSeparators() {
     Document document;
     StructureAnalysis rules;
     rules.enabled = {true, true, false, false, false, false};
+    rules.multipliers[1] = 10;
     document.setStructureAnalysis(rules);
     document.reset(L"\t\n\t\tFirst\n\tLine\n\u00a0\n\tContinued\n\n\n\u200b\n\nSecond");
     const auto& tree = document.structure();
@@ -368,6 +371,8 @@ void inlineClipboard() {
 void configurableHierarchyAndSplices() {
     Document document;
     StructureAnalysis rules;
+    rules.enabled[6] = false;
+    rules.multipliers = {10, 10, 10, 10, 10, 10, 3};
     document.setStructureAnalysis(rules);
     document.reset(L"\n\n  TITLE\n    body\n \u00a0\t\n\nnext words\n\n\nLAST");
     const auto& structure = document.structure();
@@ -479,8 +484,9 @@ void openingRulesAndGapSteps() {
     Document document;
     StructureAnalysis analysis;
     analysis.enabled = {false, false, false, true, false, true};
+    analysis.multipliers[3] = analysis.multipliers[5] = 10;
     document.setStructureAnalysis(analysis);
-    document.reset(L"Short\nprintable continuation\n\n123 note\n\n 12345678X9 quite a long line with many words here\n\nabcdefghij1");
+    document.reset(L"Short\nprintable continuation\n\n123 note\n\n 12345678X9 quite a long line with many words here in total\n\nabcdefghij1");
     const auto& scores = document.structure().scores;
     require(scores.size() == 4 && scores[0].weight == 0 && scores[1].weight == 20 &&
         scores[2].weight == 10 && scores[3].weight == 10,
@@ -548,6 +554,37 @@ void signedScoresAndShortBody() {
         "Zero-width spaces leave grid geometry unchanged");
 }
 
+void manualPageBreaksAndEmptyLineScores() {
+    const auto measure = [](std::wstring_view) { return 10; };
+    const std::wstring text = L"Title\fNext\nrow\f\f";
+    const auto sheets = paginate(text, measure, 10);
+    require(sheets.size() == 4 && sheets[0].display == L"Title" && sheets[1].display == L"Next\nrow" &&
+        sheets[2].display.empty() && sheets[3].display.empty() && sheets[1].source().start == 6,
+        "Form feeds create pages at their source offsets, including trailing blank pages");
+    const auto exact = paginate(std::wstring(linesPerPage - 1, L'\n') + L"Last\fNext", measure);
+    require(exact.size() == 2 && exact[0].rows.size() == linesPerPage && exact[1].display == L"Next",
+        "A manual break at an automatic page edge does not create an extra page");
+    require(compose(L"Alpha\fBeta", textGrid(L"X"), {0, 0}).snapshot.text == L"Xlpha\fBeta",
+        "Placement preserves explicit breaks");
+    Document document;
+    document.reset(L"Alpha\fBeta");
+    require(document.pageBreaks() == std::vector<Offset>{5} && document.structure().paragraphs.size() == 2 &&
+        document.structure().boundaries[0].strength == 0,
+        "A form feed separates paragraphs without a blank-line score");
+
+    StructureAnalysis rules;
+    rules.enabled = {true, false, false, false, false, false, true};
+    rules.blankCaps = {25, 5};
+    document.setStructureAnalysis(rules);
+    document.reset(L"First\n\n\n\n\nSecond\n\n\n\n\n");
+    require(document.structure().scores[0].weight == 5 && document.structure().scores[1].weight == 30,
+        "The preceding and following rules skip the first blank and apply independent score caps");
+    rules.blankCapEnabled.fill(false);
+    document.setStructureAnalysis(rules);
+    require(document.structure().scores[0].weight == 9 && document.structure().scores[1].weight == 42,
+        "Turning both caps off exposes the full signed-tenths score");
+}
+
 int main() {
     try {
         structure();
@@ -561,6 +598,7 @@ int main() {
         openingRulesAndGapSteps();
         headingFoldKeepsShortLastParagraph();
         signedScoresAndShortBody();
+        manualPageBreaksAndEmptyLineScores();
         folds();
         foldedPrintLayout();
         reusePrintedRows();

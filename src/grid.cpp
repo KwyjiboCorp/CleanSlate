@@ -46,7 +46,7 @@ std::wstring inlinePaste(std::wstring_view text) {
     const auto padding = [](wchar_t ch) { return ch == L' ' || ch == L'\t'; };
     Offset start = 0;
     while (start < text.size()) {
-        const auto boundary = text.find_first_of(L"\r\n", start);
+        const auto boundary = text.find_first_of(L"\r\n\f", start);
         auto end = std::min(boundary, text.size());
         while (start < end && padding(text[start])) ++start;
         while (end > start && padding(text[end - 1])) --end;
@@ -263,7 +263,7 @@ GridEdit placeGrid(std::wstring_view text, std::span<const Range> lines, const T
         if (mode != GridMode::fill && (cell == cells.end() || cell->column >= to)) {
             if (present) {
                 output.append(existing);
-                if (physical + 1 < lines.size()) output += L'\n';
+                if (physical + 1 < lines.size()) output += text[lines[physical].end];
                 outputRows = physical + 1;
             }
             continue;
@@ -329,7 +329,7 @@ GridEdit placeGrid(std::wstring_view text, std::span<const Range> lines, const T
             if (!result.rows.end) result.rows.start = physical;
             result.rows.end = physical + 1;
         }
-        if (physical + 1 < lines.size()) output += L'\n';
+        if (physical + 1 < lines.size()) output += text[lines[physical].end];
         outputRows = physical + 1;
     }
 
@@ -448,7 +448,7 @@ void appendBlankedCells(std::wstring& output, std::wstring_view text, Range row,
         for (cursor = start; cursor < stop;) {
             const auto next = nextGlyph(text, cursor);
             const auto unit = text[cursor];
-            if (unit != L'\n' && cuttableGlyph(unit)) {
+            if (!hardLineBreak(unit) && cuttableGlyph(unit)) {
                 if (blanked) {
                     const auto destination = output.size();
                     if (!blanked->empty() && blanked->back().end == destination) ++blanked->back().end;
@@ -478,7 +478,10 @@ VisualGrid stageVisualGrid(std::wstring_view text, std::vector<WrappedLine> rows
     layout.text.reserve(text.size());
     layout.rows.reserve(layout.source.size());
     for (const auto& visual : layout.source) {
-        if (!layout.rows.empty()) layout.text += L'\n';
+        if (!layout.rows.empty()) {
+            const auto prior = layout.source[layout.rows.size() - 1].source.end;
+            layout.text += prior < visual.source.start && text[prior] == pageBreakCharacter ? pageBreakCharacter : L'\n';
+        }
         const auto start = layout.text.size();
         appendBlankedCells(layout.text, text, visual.source, cut);
         layout.rows.push_back({start, layout.text.size()});
@@ -587,7 +590,7 @@ GridEdit commitVisualGrid(const VisualGrid& layout, const GridPreview& preview, 
         text.append(segment(edit.snapshot.text, line));
         if (bake && row < preview.bakeAfter.size() && preview.bakeAfter[row] && preview.hyphens[row]) text += L'-';
         if (row + 1 < preview.keptRows &&
-            (!layout.continued(row + 1) || (bake && preview.bakeAfter[row]))) text += L'\n';
+            (!layout.continued(row + 1) || (bake && preview.bakeAfter[row]))) text += edit.snapshot.text[line.end];
     }
     if (!result.placed.empty()) result.snapshot.selection = result.placed.front();
     return result;

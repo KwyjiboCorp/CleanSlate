@@ -280,7 +280,10 @@ void Editor::drawPage(HDC dc, std::size_t index, const Page& page) {
     DeleteObject(brush);
     const auto body = pageBody(index);
 
-    if (!drag_ || !drag_->moved) drawRows(dc, body, page.rows.size(), &page);
+    if (!drag_ || !drag_->moved) {
+        drawFoldBlocks(dc, body, &page);
+        drawRows(dc, body, page.rows.size(), &page);
+    }
 
     const auto previous = SelectObject(dc, uiFont_);
     SetBkMode(dc, TRANSPARENT);

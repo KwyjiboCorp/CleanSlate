@@ -343,6 +343,7 @@ void Document::updateStructure() {
     ++revision_;
     dirty_ = current_.text != saved_;
     lines_ = logicalRows(current_.text);
+    pageBreaks_.clear();
     structure_ = {};
     auto& tree = structure_;
     const auto& text = current_.text;
@@ -354,10 +355,16 @@ void Document::updateStructure() {
     const auto& characters = characterTypes();
     std::set<std::size_t, std::greater<>> collectionLevels;
     Offset blanks = 0, longest = 0;
-    bool shortOpening = false;
+    bool shortOpening = false, hardBoundary = false;
+    const auto blankWeight = [&](StructureFactor factor, std::size_t cap) {
+        const auto contribution = weight(static_cast<std::size_t>(factor), longest ? longest - 1 : 0);
+        const auto limit = static_cast<std::int64_t>(rules.blankCaps[cap]);
+        return rules.blankCapEnabled[cap] ? std::clamp(contribution, -limit, limit) : contribution;
+    };
     const auto finishParagraph = [&] {
         auto& score = tree.scores.back();
-        score.weight += weight(1, score.indentation) + weight(3, shortOpening);
+        score.weight += weight(1, score.indentation) + weight(3, shortOpening) +
+            blankWeight(StructureFactor::followingBlanks, 1);
         const auto size = static_cast<std::int64_t>(std::max(1u, rules.orderSize)) * 10;
         score.rawOrder = score.weight / size - (score.weight % size < 0);
         const auto order = static_cast<Offset>(std::max<std::int64_t>(0, score.rawOrder));
@@ -365,17 +372,27 @@ void Document::updateStructure() {
         if (score.order) collectionLevels.insert(score.order + 1);
     };
     for (const auto line : lines_) {
+        const bool pageEnds = line.end < text.size() && text[line.end] == pageBreakCharacter;
+        if (pageEnds) pageBreaks_.push_back(line.end);
         if (!line.length()) {
-            longest = std::max(longest, ++blanks);
+            if (pageEnds) {
+                hardBoundary = true;
+                blanks = 0;
+            } else if (line.start && text[line.start - 1] == pageBreakCharacter && line.start == text.size()) {
+                // A trailing manual break opens a page without adding an empty-line point.
+            } else longest = std::max(longest, ++blanks);
             continue;
         }
         blanks = 0;
         auto first = line.start;
         while (first < line.end && trivialCharacter(text[first])) ++first;
-        if (first == line.end) continue;
+        if (first == line.end) {
+            hardBoundary |= pageEnds;
+            continue;
+        }
         const auto indent = static_cast<Offset>(std::count_if(text.begin() + line.start, text.begin() + first, indentationSpace));
         const auto opening = tree.paragraphs.empty();
-        if (opening || longest) {
+        if (opening || longest || hardBoundary) {
             if (opening) tree.content.start = line.start;
             else {
                 finishParagraph();
@@ -401,7 +418,7 @@ void Document::updateStructure() {
                 }
             }
             shortOpening = words <= rules.shortWords;
-            const auto firstWeight = weight(0, longest ? longest - 1 : 0) +
+            const auto firstWeight = blankWeight(StructureFactor::blanks, 0) +
                 weight(2, cased && upper * 100 >= cased * rules.uppercasePercent) +
                 weight(4, opening ? rules.firstBonus : 0) + weight(5, number);
             tree.scores.push_back({firstWeight, 0, 0, indent});
@@ -411,6 +428,7 @@ void Document::updateStructure() {
             shortOpening = false;
         }
         longest = 0;
+        hardBoundary = pageEnds;
         tree.content.end = line.end;
     }
     if (!tree.paragraphs.empty()) finishParagraph();
@@ -445,6 +463,8 @@ std::vector<ParagraphFragment> Document::fragments(std::span<const Range> ranges
 
 namespace {
 void separateParagraphs(std::wstring& left, std::wstring_view right) {
+    if ((!left.empty() && left.back() == pageBreakCharacter) ||
+        (!right.empty() && right.front() == pageBreakCharacter)) return;
     const auto trailing = left.find_last_not_of(L'\n');
     const auto leading = right.find_first_not_of(L'\n');
     const auto before = trailing == std::wstring::npos ? left.size() : left.size() - trailing - 1;
@@ -461,7 +481,7 @@ FragmentText assembleFragments(std::wstring_view text, std::span<const Paragraph
                                bool combine, bool smart, std::span<const Range> prefixes = {}) {
     FragmentText assembled;
     auto& output = assembled.text;
-    const auto space = trivialCharacter;
+    const auto space = [](wchar_t unit) { return unit != pageBreakCharacter && trivialCharacter(unit); };
     const ParagraphFragment* previous = nullptr;
     for (const auto& piece : pieces) {
         auto body = piece.source;
@@ -483,7 +503,7 @@ FragmentText assembleFragments(std::wstring_view text, std::span<const Paragraph
             } else {
                 const bool naturalGap = !piece.rectangle && !previous->rectangle &&
                     !previous->endsInside && !piece.startsInside && previous->source.end < body.start &&
-                    std::all_of(text.begin() + previous->source.end, text.begin() + body.start, trivialCharacter) &&
+                    std::all_of(text.begin() + previous->source.end, text.begin() + body.start, space) &&
                     std::count(text.begin() + previous->source.end, text.begin() + body.start, L'\n') >= 2;
                 if (naturalGap) output.append(segment(text, {previous->source.end, body.start}));
                 else separateParagraphs(output, segment(text, body));
@@ -532,12 +552,14 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
                 if (carrySeparator) {
                     cut.start = first ? paragraphs[first - 1].end : 0;
                     prefixes[&piece - pieces.data()] = {cut.start, piece.source.start};
-                } else if (first && structure_.boundaries[first - 1].span.length() == 2) {
+                } else if (first && segment(text, structure_.boundaries[first - 1].span) == L"\n\n") {
                     cut.start = paragraphs[first - 1].end;
                 } else if (last + 1 < paragraphs.size()) {
                     // A long gap belongs to its position. If both sides have
                     // one, delete the body's line break and keep both runs.
-                    cut.end = structure_.boundaries[last].span.length() == 2 ? paragraphs[last + 1].start : cut.end + 1;
+                    const auto gap = segment(text, structure_.boundaries[last].span);
+                    if (gap == L"\n\n") cut.end = paragraphs[last + 1].start;
+                    else if (!gap.empty() && gap.front() == L'\n') ++cut.end;
                 }
             }
         }
@@ -558,18 +580,18 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
     output.reserve(text.size() + 8);
     bool inserted = false;
     bool padAfter = false, joinAfter = false;
-    const auto horizontal = [](wchar_t unit) { return unit != L'\n' && trivialCharacter(unit); };
+    const auto horizontal = [](wchar_t unit) { return !hardLineBreak(unit) && trivialCharacter(unit); };
     const auto append = [&](Range range) {
         if (!range.length()) return;
         if (padAfter) {
             if (target == 0 && range.start == 0 && structure_.content.start > 0) output += L'\n';
-            else if (text[range.start] != L'\n') separateParagraphs(output, segment(text, range));
+            else if (!hardLineBreak(text[range.start])) separateParagraphs(output, segment(text, range));
             padAfter = false;
         } else if (joinAfter) {
             joinAfter = false;
             while (range.start < range.end && horizontal(text[range.start])) ++range.start;
-            if (range.length() && text[range.start] != L'\n' && !output.empty() &&
-                !horizontal(output.back()) && output.back() != L'\n') output += L' ';
+            if (range.length() && !hardLineBreak(text[range.start]) && !output.empty() &&
+                !horizontal(output.back()) && !hardLineBreak(output.back())) output += L' ';
         }
         move.relocations.push_back({range, output.size()});
         output.append(segment(text, range));
@@ -581,7 +603,7 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
         const bool joined = joinPrevious || joinNext;
         if (carrySeparator && leading.length()) {
             const auto prefix = segment(text, leading);
-            if (!output.empty() && output.back() != L'\n' && std::count(prefix.begin(), prefix.end(), L'\n') < 2)
+            if (!output.empty() && !hardLineBreak(output.back()) && std::count(prefix.begin(), prefix.end(), L'\n') < 2 && prefix.find(pageBreakCharacter) == prefix.npos)
                 output += L"\n\n";
             move.relocations.push_back({leading, output.size()});
             output.append(prefix);
@@ -598,8 +620,8 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
                 }
             }
             while (trimmed < payload.text.size() && horizontal(payload.text[trimmed])) ++trimmed;
-            if (!output.empty() && output.back() != L'\n' && trimmed < payload.text.size()) output += L' ';
-        } else if (!joined && !output.empty() && output.back() != L'\n') separateParagraphs(output, payload.text);
+            if (!output.empty() && !hardLineBreak(output.back()) && trimmed < payload.text.size()) output += L' ';
+        } else if (!joined && !output.empty() && !hardLineBreak(output.back())) separateParagraphs(output, payload.text);
         const auto destination = output.size();
         for (auto offset : payload.offsets) {
             const auto discarded = offset.destination < trimmed ? trimmed - offset.destination : 0;
@@ -678,7 +700,7 @@ std::size_t pagesTouched(std::span<const Page> pages, Range selection) {
 std::vector<Range> logicalRows(std::wstring_view text) {
     std::vector<Range> rows;
     for (Offset start = 0;;) {
-        const auto next = text.find(L'\n', start);
+        const auto next = text.find_first_of(hardLineBreaks, start);
         rows.push_back({start, next == std::wstring_view::npos ? text.size() : next});
         if (next == std::wstring_view::npos) return rows;
         start = next + 1;
@@ -701,6 +723,14 @@ Offset Projection::toDisplay(Offset source) const {
     const auto& fold = *std::prev(next);
     if (source < fold.source.end) return fold.display.start;
     return fold.display.end + source - fold.source.end;
+}
+
+const Projection::Fold* Projection::foldCovering(Offset source) const {
+    const auto next = std::upper_bound(folds.begin(), folds.end(), source,
+        [](Offset position, const Fold& fold) { return position < fold.section; });
+    if (next == folds.begin()) return nullptr;
+    const auto& fold = *std::prev(next);
+    return fold.marker.length() && source < fold.sectionEnd ? &fold : nullptr;
 }
 
 Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sections,
@@ -731,6 +761,7 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
                 else paragraphs.back().end = line.end;
                 startParagraph = false;
             } else if (!line.length()) startParagraph = true;
+            if (line.end < section.end && text[line.end] == pageBreakCharacter) startParagraph = true;
         }
         if (paragraphs.empty()) continue;
         const auto first = rowAt(paragraphs.front().start);
@@ -893,7 +924,7 @@ std::vector<Page> paginate(std::wstring_view text, const Measure& measure, int a
     const int width = paperWidth - 2 * paperMargin;
     const int tab = 4 * std::max(1, measure(L" "));
     for (Offset line = 0;;) {
-        const auto newline = text.find(L'\n', line);
+        const auto newline = text.find_first_of(hardLineBreaks, line);
         const auto lineEnd = newline == std::wstring_view::npos ? text.size() : newline;
         const auto body = text.substr(line, lineEnd - line);
         const bool fixed = asciiAdvance > 0 && std::all_of(body.begin(), body.end(),
@@ -928,6 +959,10 @@ std::vector<Page> paginate(std::wstring_view text, const Measure& measure, int a
             start = end;
         } while (start < lineEnd);
         if (newline == std::wstring_view::npos) break;
+        if (text[newline] == pageBreakCharacter) {
+            pages.emplace_back();
+            pages.back().number = pages.size();
+        }
         line = newline + 1;
     }
     return pages;

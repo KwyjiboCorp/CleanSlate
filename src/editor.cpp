@@ -493,10 +493,11 @@ bool Editor::preTranslate(const MSG& message) {
             return true;
         }
     }
-    if (message.hwnd == edit_ && key == VK_RETURN && (mods == shift || mods == 0) && !composing_) {
+    if (message.hwnd == edit_ && key == VK_RETURN && (mods == control || mods == shift || mods == 0) && !composing_) {
         captureSelection();
         const std::wstring_view soft[] = {L"\n\u00a0", L"\n\u200b", L"\n "};
-        replaceSelected(mods == shift ? soft[static_cast<std::size_t>(settings_.softBreakSpace)] : L"\n");
+        replaceSelected(mods == control ? L"\f" :
+            mods == shift ? soft[static_cast<std::size_t>(settings_.softBreakSpace)] : L"\n");
         return true;
     }
     if ((mods == (control | alt)) && (key == 'V' || key == 'X') && (message.lParam & (1L << 30)) &&
@@ -1101,13 +1102,26 @@ void fillPresets(HWND dialog, const SettingsDraft& draft, std::size_t selected) 
 int factorControl(std::size_t factor, bool multiplier) {
     if (factor == static_cast<std::size_t>(StructureFactor::openingNumber))
         return multiplier ? IDC_NUMBER_MULTIPLIER : IDC_OPENING_NUMBER;
+    if (factor == static_cast<std::size_t>(StructureFactor::followingBlanks))
+        return multiplier ? IDC_FOLLOWING_MULTIPLIER : IDC_FOLLOWING_EMPTY;
     return (multiplier ? IDC_MULTIPLIER_FIRST : IDC_FACTOR_FIRST) + static_cast<int>(factor);
+}
+
+constexpr int blankCapControls[]{IDC_PRECEDING_CAP, IDC_FOLLOWING_CAP};
+constexpr int blankCapToggles[]{IDC_PRECEDING_CAP_ENABLED, IDC_FOLLOWING_CAP_ENABLED};
+
+int decimalControl(std::size_t field) {
+    return field < structureFactorCount ? factorControl(field, true) : blankCapControls[field - structureFactorCount];
 }
 
 void showAnalysis(HWND page, const StructureAnalysis& rules) {
     for (std::size_t n = 0; n < structureFactorCount; ++n) {
         CheckDlgButton(page, factorControl(n, false), rules.enabled[n] ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemTextW(page, factorControl(n, true), formatTenths(rules.multipliers[n]).c_str());
+    }
+    for (std::size_t n = 0; n < rules.blankCaps.size(); ++n) {
+        CheckDlgButton(page, blankCapToggles[n], rules.blankCapEnabled[n] ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemTextW(page, blankCapControls[n], formatTenths(rules.blankCaps[n]).c_str());
     }
     SetDlgItemInt(page, IDC_UPPERCASE_PERCENT, rules.uppercasePercent, FALSE);
     SetDlgItemInt(page, IDC_SHORT_WORDS, rules.shortWords, FALSE);
@@ -1126,13 +1140,20 @@ std::optional<StructureAnalysis> readAnalysis(HWND page, int& invalid) {
         if (!invalid && (!valid || value < low || value > high)) invalid = id;
         return value;
     };
+    const auto decimal = [&](int field, bool positive) {
+        wchar_t value[32]{};
+        GetDlgItemTextW(page, field, value, static_cast<int>(std::size(value)));
+        const auto parsed = parseMultiplier(value);
+        if (!invalid && (!parsed || (positive && *parsed <= 0))) invalid = field;
+        return parsed.value_or(0);
+    };
     for (std::size_t n = 0; n < structureFactorCount; ++n) {
         result.enabled[n] = IsDlgButtonChecked(page, factorControl(n, false)) == BST_CHECKED;
-        wchar_t value[32]{};
-        const auto field = factorControl(n, true);
-        GetDlgItemTextW(page, field, value, static_cast<int>(std::size(value)));
-        if (const auto multiplier = parseMultiplier(value)) result.multipliers[n] = *multiplier;
-        else if (!invalid) invalid = field;
+        result.multipliers[n] = decimal(factorControl(n, true), false);
+    }
+    for (std::size_t n = 0; n < result.blankCaps.size(); ++n) {
+        result.blankCapEnabled[n] = IsDlgButtonChecked(page, blankCapToggles[n]) == BST_CHECKED;
+        result.blankCaps[n] = decimal(blankCapControls[n], true);
     }
     result.uppercasePercent = number(IDC_UPPERCASE_PERCENT, 0, 100);
     result.shortWords = number(IDC_SHORT_WORDS, 1, 1000);
@@ -1153,6 +1174,7 @@ void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& dr
     showAnalysis(dialog, settings.analysis);
     CheckDlgButton(dialog, IDC_COMBINE_PARTIAL, settings.workflow.combinePartial ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_SMART_MERGE, settings.workflow.smartMerge ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_HIDDEN_BLOCK, settings.workflow.hiddenBlock ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_HIDDEN_INFO, settings.workflow.hiddenInfo ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_HIERARCHY_SCORE, static_cast<UINT>(settings.hierarchyScore));
@@ -1170,8 +1192,8 @@ void displaySettingsPage(HWND dialog, bool document) {
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         const auto id = GetDlgCtrlID(child);
         if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL) continue;
-        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_PLAIN_PAGE_BREAKS) ||
-            (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 16);
+        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_HIDDEN_BLOCK) ||
+            (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 24);
         ShowWindow(child, document == behavior ? SW_SHOWNA : SW_HIDE);
     }
 }
@@ -1269,6 +1291,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         auto documentSpin = IDC_DOC_SPIN_FIRST;
         for (std::size_t factor = 0; factor < structureFactorCount; ++factor)
             addSpin(documentSpin++, factorControl(factor, true), -maxMultiplierTenths, maxMultiplierTenths, true);
+        for (const auto field : blankCapControls)
+            addSpin(documentSpin++, field, 1, maxMultiplierTenths, true);
         for (const auto& [field, low, high] : {std::tuple{IDC_UPPERCASE_PERCENT, 0, 100}, std::tuple{IDC_SHORT_WORDS, 1, 1000},
             std::tuple{IDC_FIRST_BONUS, 0, 1000}, std::tuple{IDC_ORDER_SIZE, 1, 1000},
             std::tuple{IDC_ORDER_CAP, 1, 1000}, std::tuple{IDC_DRAG_COLLAPSE, 1, 100},
@@ -1294,12 +1318,14 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     if (message == WM_NOTIFY) {
         const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
         if (notification->code == UDN_DELTAPOS && notification->idFrom >= IDC_DOC_SPIN_FIRST &&
-            notification->idFrom < IDC_DOC_SPIN_FIRST + structureFactorCount) {
-            const auto field = factorControl(notification->idFrom - IDC_DOC_SPIN_FIRST, true);
+            notification->idFrom < IDC_DOC_SPIN_FIRST + structureFactorCount + std::size(blankCapControls)) {
+            const auto index = notification->idFrom - IDC_DOC_SPIN_FIRST;
+            const auto field = decimalControl(index);
             wchar_t value[32]{};
             GetDlgItemTextW(dialog, field, value, static_cast<int>(std::size(value)));
             const auto delta = reinterpret_cast<const NMUPDOWN*>(lParam)->iDelta;
-            const auto tenths = std::clamp(parseMultiplier(value).value_or(0) + delta, -maxMultiplierTenths, maxMultiplierTenths);
+            const auto low = index < structureFactorCount ? -maxMultiplierTenths : 1;
+            const auto tenths = std::clamp(parseMultiplier(value).value_or(0) + delta, low, maxMultiplierTenths);
             SetDlgItemTextW(dialog, field, formatTenths(tenths).c_str());
             SetWindowLongPtrW(dialog, DWLP_MSGRESULT, 1);
             return TRUE;
@@ -1316,7 +1342,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         return TRUE;
     }
     if (!draft->filling && ((id >= IDC_FACTOR_FIRST && id <= IDC_CAP_ENABLED) ||
-        id == IDC_OPENING_NUMBER || id == IDC_NUMBER_MULTIPLIER || id == IDC_NUMBER_CHARACTERS) &&
+        id == IDC_OPENING_NUMBER || id == IDC_NUMBER_MULTIPLIER || id == IDC_NUMBER_CHARACTERS ||
+        (id >= IDC_FOLLOWING_EMPTY && id <= IDC_FOLLOWING_CAP)) &&
         (HIWORD(wParam) == BN_CLICKED || HIWORD(wParam) == EN_CHANGE)) {
         int invalid = 0;
         if (const auto current = readAnalysis(dialog, invalid)) draft->unsaved = *current;
@@ -1337,7 +1364,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         int invalid = 0;
         const auto rules = readAnalysis(dialog, invalid);
         if (!rules) {
-            MessageBoxW(dialog, L"Check the number range. Multipliers accept tenths from -1000 to 1000.", L"Structure analysis", MB_OK | MB_ICONWARNING);
+            MessageBoxW(dialog, L"Check the number range. Multipliers accept signed tenths. Blank-line caps must be positive.", L"Structure analysis", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dialog, invalid));
             return TRUE;
         }
@@ -1467,7 +1494,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         if (!rules) {
             TabCtrl_SetCurSel(GetDlgItem(dialog, IDC_SETTINGS_TAB), 1);
             displaySettingsPage(dialog, true);
-            MessageBoxW(dialog, L"Check the number range. Multipliers accept tenths from -1000 to 1000.", L"Structure analysis", MB_OK | MB_ICONWARNING);
+            MessageBoxW(dialog, L"Check the number range. Multipliers accept signed tenths. Blank-line caps must be positive.", L"Structure analysis", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dialog, invalid));
             return TRUE;
         }
@@ -1491,7 +1518,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         changes.workflow = {IsDlgButtonChecked(dialog, IDC_COMBINE_PARTIAL) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_SMART_MERGE) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_HIDDEN_INFO) == BST_CHECKED,
-            IsDlgButtonChecked(dialog, IDC_EDITED_PARAGRAPHS) == BST_CHECKED, static_cast<int>(collapse)};
+            IsDlgButtonChecked(dialog, IDC_EDITED_PARAGRAPHS) == BST_CHECKED, static_cast<int>(collapse),
+            IsDlgButtonChecked(dialog, IDC_HIDDEN_BLOCK) == BST_CHECKED};
         editor->settings_ = changes;
         EndDialog(dialog, IDOK);
         return TRUE;

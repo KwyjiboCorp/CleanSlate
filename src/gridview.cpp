@@ -87,7 +87,7 @@ TextGrid decodeGrid(std::span<const std::uint32_t> data) {
             std::wstring glyph;
             for (Offset i = 0; i < length; ++i) {
                 const auto unit = data[offset++];
-                if (!unit || unit > 0xffff || unit == L'\r' || unit == L'\n' || unit == L'\t') return {};
+                if (!unit || unit > 0xffff || unit == L'\r' || hardLineBreak(static_cast<wchar_t>(unit)) || unit == L'\t') return {};
                 glyph += static_cast<wchar_t>(unit);
             }
             if (nextGlyph(glyph, 0) != glyph.size()) return {};
@@ -647,9 +647,8 @@ void Editor::transformText(Action action, std::optional<Range> section) {
             if (transformed) consume(makePages(input));
             else consume(printedPages());
         } else {
-            const auto columns = settings_.wrap ? wrapColumns() : storedWrapColumns();
             const auto lines = transformed ? logicalRows(input) : document_.lines();
-            for (const auto& line : wrapLines(input, lines, columns)) add(line);
+            for (const auto& line : plainWrappedRows(input, lines)) add(line);
         }
         if (!edits.empty()) transformed = apply(input);
     }
@@ -671,7 +670,7 @@ std::vector<WrappedLine> Editor::placementRows() {
         for (const auto& page : printed)
             for (const auto& row : page.rows) rows.push_back({row.source});
     } else if (settings_.wrap) {
-        return wrapLines(document_.text(), document_.lines(), wrapColumns());
+        return plainWrappedRows(document_.text(), document_.lines());
     } else {
         for (auto line : document_.lines()) rows.push_back({line});
     }
@@ -864,7 +863,7 @@ void Editor::composePlacement() {
     GridWrap reflow;
     if (limit) {
         reflow = [&](std::wstring_view text) {
-            if (!settings_.paged) return wrapLines(text, logicalRows(text), limit);
+            if (!settings_.paged) return plainWrappedRows(text, logicalRows(text));
             std::vector<WrappedLine> rows;
             for (const auto& page : makePages(text))
                 for (const auto& row : page.rows) rows.push_back({row.source});

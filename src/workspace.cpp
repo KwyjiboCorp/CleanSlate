@@ -351,7 +351,7 @@ void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, s
         if (point->column > columns) padded.append(point->column - columns, L' ');
         padded.append(inserted);
         // Keep the following visual row after the padded text at a soft-wrap boundary.
-        if (point->line + 1 < count && row.end == gridRow(point->line + 1).text.start && padded.back() != L'\n') {
+        if (point->line + 1 < count && row.end == gridRow(point->line + 1).text.start && !hardLineBreak(padded.back())) {
             padded += L'\n';
             trailingBreak = 1;
         }
@@ -376,7 +376,8 @@ void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, s
         }
     }
     std::optional<Range> oldLines;
-    if (changed && printRevision_ == document_.revision()) {
+    if (changed && printRevision_ == document_.revision() && document_.pageBreaks().empty() &&
+        inserted.find(pageBreakCharacter) == inserted.npos) {
         const auto& lines = document_.lines();
         oldLines = {lines[document_.lineAt(span.start).line].start, lines[document_.lineAt(span.end).line].end};
     }
@@ -416,7 +417,7 @@ Range Editor::overtypeSpan(Range span, std::wstring_view inserted) const {
     if (!overtyping_ || virtualCaret_ || span.length()) return span;
     const auto& text = document_.text();
     for (Offset n = 0; n < inserted.size() && span.end < text.size() &&
-         inserted[n] != L'\n' && text[span.end] != L'\n'; n = nextGlyph(inserted, n)) {
+         !hardLineBreak(inserted[n]) && !hardLineBreak(text[span.end]); n = nextGlyph(inserted, n)) {
         const auto next = nextGlyph(text, span.end);
         if (std::any_of(projection_.folds.begin(), projection_.folds.end(), [&](const Projection::Fold& fold) {
             return span.end < fold.source.end && fold.source.start < next;
@@ -754,6 +755,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         const auto wrap = wrapGrip();
         if (PtInRect(&wrap, point)) {
+            if (settings_.wrapSnap == WrapSnap::pageWidth) return 0;
             wrapGrab_ = true;
             wrapGrabSnapped_ = wrapSnapped();
             wrapAnchor_ = point.x - (wrap.left + wrap.right) / 2;
@@ -926,7 +928,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             }
             const auto wrap = wrapGrip();
             if (wrapGrab_ || PtInRect(&wrap, point) || marginGrab_ || (!settings_.paged && !drag_ && PtInRect(&grip, point))) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                SetCursor(LoadCursorW(nullptr, settings_.wrapSnap == WrapSnap::pageWidth ? IDC_ARROW : IDC_SIZEWE));
                 return TRUE;
             }
             bool textArea = false;
@@ -949,6 +951,7 @@ void Editor::repaintGutter() { InvalidateRect(workspace_, nullptr, FALSE); }
 
 SectionKey Editor::handleKey(const Handle& handle) const {
     const auto start = document_.structure().paragraphs[handle.paragraph].start;
+    if (const auto outer = outerFoldAt(start)) return *outer;
     if (!handle.higher) return {start, 1};
     if (sectionCycle_ && sectionCycle_->start == start) return *sectionCycle_;
     return document_.structure().sectionHandle(handle.paragraph).value_or(SectionKey{start, 1});
@@ -1024,7 +1027,7 @@ void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bo
     handleAnchor_ = shift && previousAnchor ? previousAnchor : std::optional{key};
     handleAnchorHigher_ = anchorHigher;
     handleSequence_ = std::move(sequence);
-    if (higher) sectionCycle_ = key;
+    if (higher || key.level > 1) sectionCycle_ = key;
     else clearSectionCycle();
     if (ranges.size() > 1) selectedRanges_ = ranges;
     document_.select(ranges.empty() ? Range{key.start, key.start} : ranges.back());
@@ -1071,6 +1074,8 @@ std::vector<Editor::Handle> Editor::visibleHandles() const {
             const auto source = projection_.toSource(span.start);
             const auto paragraph = groupAt(paragraphs, source);
             if (paragraph == previous || source < paragraphs[paragraph].start || source > paragraphs[paragraph].end) continue;
+            const auto* fold = projection_.foldCovering(source);
+            if (fold && (paragraphs[paragraph].start != fold->section || source != fold->section)) continue;
             previous = paragraph;
             handles.push_back({paragraph, index, false, {std::max(rail.left, rail.right - scale(22)), y, rail.right, bottom}});
             if (!IsRectEmpty(&higherRail) && structure.sectionHandle(paragraph)) {
@@ -1164,7 +1169,7 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
         if (!span->length()) continue;
         const auto from = std::max(span->start, row.start) - row.start;
         const auto to = std::min(span->end, row.end) - row.start;
-        const auto newline = span->end > row.end && row.end < view.text.size() && view.text[row.end] == L'\n'
+        const auto newline = span->end > row.end && row.end < view.text.size() && hardLineBreak(view.text[row.end])
             ? std::max(1, advance_ / 2) : 0;
         fill(dc, {x + positions[from], y, x + positions[to] + newline, y + pitch}, selectionColor.value_or(palette().selection));
     }
@@ -1256,35 +1261,83 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
             }
         }
     }
-    if (row.end < view.text.size() && view.text[row.end] == L'\n' && inSelection(row.end) && original(row.end))
-        TextOutW(dc, x + positions.back(), y, L"\u00b6", 1);
+    if (row.end < view.text.size() && hardLineBreak(view.text[row.end]) && inSelection(row.end) && original(row.end))
+        TextOutW(dc, x + positions.back(), y, view.text[row.end] == pageBreakCharacter ? L"\u21a1" : L"\u00b6", 1);
     SetTextColor(dc, ink);
 }
 
 void Editor::drawPlainPageBreaks(HDC dc) {
-    if (!settings_.plainPageBreaks || plain_.rows.empty()) return;
-    const auto& pages = printedPages();
-    if (pages.size() < 2) return;
+    if (plain_.rows.empty() || (!settings_.plainPageBreaks && document_.pageBreaks().empty())) return;
     const auto body = plainBody();
     const auto first = lineAtY(canvasTop(), body.top, plain_.rows.size());
     const auto source = projection_.toSource(plain_.rows[first].start);
-    const int left = std::max(0, marginOffset() - scale(5));
-    const int right = settings_.wrap ? std::min(canvasWidth_, wrapGuideEdge() + scale(5)) : canvasWidth_ - scale(5);
-    int lastY = -1;
+    const int edge = settings_.wrap ? wrapGuideEdge() : canvasWidth_;
+    // Extend by the width of the Plain section-handle column when both sides fit.
+    const int extension = std::max(0, std::min({scale(28), marginOffset(),
+        settings_.wrap ? canvasWidth_ - edge : scale(28)}));
+    const int left = marginOffset() - extension;
+    const int right = std::min(canvasWidth_, edge + extension);
     const auto saved = SaveDC(dc);
     IntersectClipRect(dc, left, canvasTop(), right, canvasHeight_);
-    for (auto page = std::max<std::size_t>(1, pageIndexAt(pages, source)); page < pages.size(); ++page) {
-        const auto start = pages[page].source().start;
+    int lastY = -1;
+    const auto draw = [&](Offset start, COLORREF ink) {
         const auto displayed = projection_.toDisplay(start);
-        if (projection_.toSource(displayed) != start) continue;
+        const auto* fold = projection_.foldCovering(start);
+        if (projection_.toSource(displayed) != start || (fold && start > fold->section)) return true;
         const auto y = body.top + pageUnit(static_cast<int>(plainLineAt(displayed)) * paperLine);
-        if (y >= canvasHeight_) break;
-        if (y < canvasTop() || y == lastY) continue;
+        if (y >= canvasHeight_) return false;
+        if (y < canvasTop() || y == lastY) return true;
         lastY = y;
-        for (auto x = left; x < right; x += scale(9))
-            stroke(dc, palette().line, x, y, std::min(x + scale(5), right), y);
+        for (auto x = left; x < right; x += scale(25))
+            stroke(dc, ink, x, y, std::min(x + scale(17), right), y);
+        return true;
+    };
+    if (settings_.plainPageBreaks) {
+        const auto& sheets = printedPages();
+        for (auto n = std::max<std::size_t>(1, pageIndexAt(sheets, source)); n < sheets.size(); ++n)
+            if (!draw(sheets[n].source().start, palette().line)) break;
     }
+    lastY = -1;
+    const auto& breaks = document_.pageBreaks();
+    for (auto i = std::lower_bound(breaks.begin(), breaks.end(), source ? source - 1 : 0); i != breaks.end(); ++i)
+        if (!projection_.foldCovering(*i) && !draw(*i + 1, palette().muted)) break;
     RestoreDC(dc, saved);
+}
+
+void Editor::drawFoldBlocks(HDC dc, const RECT& body, const Page* page) {
+    if (!settings_.workflow.hiddenBlock || projection_.folds.empty() || placement_ || (drag_ && drag_->moved)) return;
+    const auto visible = page ? page->source() : Range{projection_.text.size(), projection_.text.size()};
+    const auto count = page ? page->rows.size() : plain_.rows.size();
+    if (!count) return;
+    const auto firstVisible = lineAtY(canvasTop(), body.top, count);
+    const auto displayStart = page ? page->rows[firstVisible].source.start : plain_.rows[firstVisible].start;
+    const auto source = projection_.toSource(displayStart);
+    const auto first = std::lower_bound(projection_.folds.begin(), projection_.folds.end(), source,
+        [](const Projection::Fold& fold, Offset offset) { return fold.sectionEnd <= offset; });
+    const auto base = page ? palette().paper : palette().canvas;
+    const auto hover = palette().hover;
+    const auto tint = RGB((2 * GetRValue(base) + GetRValue(hover)) / 3,
+        (2 * GetGValue(base) + GetGValue(hover)) / 3, (2 * GetBValue(base) + GetBValue(hover)) / 3);
+    const auto pageNumber = page ? static_cast<std::size_t>(page - pages().data()) : 0;
+    const auto topMargin = page ? body.top : canvasTop();
+    const auto bottomMargin = page ? body.bottom : static_cast<LONG>(canvasHeight_);
+    const auto left = page ? gutter(pageNumber, true).left : static_cast<LONG>(marginOffset());
+    const auto right = page ? body.right : settings_.wrap ? wrapGuideEdge() : canvasWidth_;
+    for (auto i = first; i != projection_.folds.end(); ++i) {
+        if (!i->marker.length()) continue;
+        const auto from = projection_.toDisplay(i->section);
+        const auto through = std::max(i->secondRow.end, i->lastRow.end) - 1;
+        if (page && from > visible.end) break;
+        if (through < displayStart) continue;
+        const auto row = page ? page->rowAt(from) : plainLineAt(from);
+        const auto tail = page ? page->rowAt(through) : plainLineAt(through);
+        const LONG y = body.top + pageUnit(static_cast<int>(row) * paperLine);
+        if (y >= canvasHeight_) break;
+        const RECT block{std::max<LONG>(0, left), std::max<LONG>({y, topMargin, canvasTop()}),
+            std::min<LONG>(right, canvasWidth_), std::min<LONG>({body.top + pageUnit(static_cast<int>(tail + 1) * paperLine),
+                bottomMargin, canvasHeight_})};
+        if (!IsRectEmpty(&block)) fill(dc, block, tint);
+    }
 }
 
 void Editor::drawHandles(HDC dc) {
@@ -1363,8 +1416,10 @@ void Editor::renderWorkspace() {
             stroke(dc, wrapGrab_ ? color.accent : color.line, edge, canvasTop(), edge, canvasHeight_);
         }
         if (!drag_ || !drag_->moved) {
+            const auto body = plainBody();
+            drawFoldBlocks(dc, body, nullptr);
             if (!placement_) drawPlainPageBreaks(dc);
-            drawRows(dc, plainBody(), visiblePlain().rows.size(), nullptr);
+            drawRows(dc, body, visiblePlain().rows.size(), nullptr);
         }
     }
     if (!placement_ && !composition_.empty()) {
