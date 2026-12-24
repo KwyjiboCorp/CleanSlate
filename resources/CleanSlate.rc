@@ -4,8 +4,8 @@
 IDI_CLEANSLATE ICON "CleanSlate.ico"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,4,0
-PRODUCTVERSION 0,6,4,0
+FILEVERSION 0,6,5,0
+PRODUCTVERSION 0,6,5,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -15,11 +15,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.4"
+            VALUE "FileVersion", "0.6.5"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.4"
+            VALUE "ProductVersion", "0.6.5"
         END
     END
     BLOCK "VarFileInfo"

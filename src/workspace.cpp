@@ -1279,11 +1279,13 @@ void Editor::drawPlainPageBreaks(HDC dc) {
     const auto body = plainBody();
     const auto first = lineAtY(canvasTop(), body.top, plain_.rows.size());
     const auto source = projection_.toSource(plain_.rows[first].start);
+    const auto margin = marginGrip();
+    const int marginLine = (margin.left + margin.right) / 2;
     const int edge = settings_.wrap ? wrapGuideEdge() : canvasWidth_;
-    // Extend by the width of the Plain section-handle column when both sides fit.
-    const int extension = std::max(0, std::min({scale(28), marginOffset(),
+    // Extend from the two painted guides by the same amount.
+    const int extension = std::max(0, std::min({scale(28), marginLine,
         settings_.wrap ? canvasWidth_ - edge : scale(28)}));
-    const int left = marginOffset() - extension;
+    const int left = marginLine - extension;
     const int right = std::min(canvasWidth_, edge + extension);
     const auto saved = SaveDC(dc);
     IntersectClipRect(dc, left, canvasTop(), right, canvasHeight_);
@@ -1296,8 +1298,13 @@ void Editor::drawPlainPageBreaks(HDC dc) {
         if (y >= canvasHeight_) return false;
         if (y < canvasTop() || y == lastY) return true;
         lastY = y;
-        for (auto x = left; x < right; x += scale(25))
-            stroke(dc, ink, x, y, std::min(x + scale(17), right), y);
+        const int length = right - left;
+        const int dashes = std::max(1, (length + scale(8)) / scale(25));
+        const int width = dashes == 1 ? length : scale(17);
+        for (int n = 0; n < dashes; ++n) {
+            const int x = left + (dashes == 1 ? 0 : MulDiv(n, length - width, dashes - 1));
+            stroke(dc, ink, x, y, x + width, y);
+        }
         return true;
     };
     if (settings_.plainPageBreaks) {
@@ -1329,7 +1336,8 @@ void Editor::drawFoldBlocks(HDC dc, const RECT& body, const Page* page) {
     const auto pageNumber = page ? static_cast<std::size_t>(page - pages().data()) : 0;
     const auto topMargin = page ? body.top : canvasTop();
     const auto bottomMargin = page ? body.bottom : static_cast<LONG>(canvasHeight_);
-    const auto left = page ? gutter(pageNumber, true).left : static_cast<LONG>(marginOffset());
+    const auto margin = marginGrip();
+    const auto left = page ? gutter(pageNumber, true).left : (margin.left + margin.right) / 2;
     const auto right = page ? body.right : settings_.wrap ? wrapGuideEdge() : canvasWidth_;
     for (auto i = first; i != projection_.folds.end(); ++i) {
         if (!i->marker.length()) continue;
