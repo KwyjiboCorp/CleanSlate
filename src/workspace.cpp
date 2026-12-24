@@ -935,7 +935,11 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 return TRUE;
             }
             const auto wrap = wrapGrip();
-            if (wrapGrab_ || PtInRect(&wrap, point) || marginGrab_ || (!settings_.paged && !drag_ && PtInRect(&grip, point))) {
+            if (marginGrab_ || (!settings_.paged && !drag_ && PtInRect(&grip, point))) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+            if (wrapGrab_ || PtInRect(&wrap, point)) {
                 SetCursor(LoadCursorW(nullptr, settings_.wrapSnap == WrapSnap::pageWidth ? IDC_ARROW : IDC_SIZEWE));
                 return TRUE;
             }
@@ -1083,7 +1087,7 @@ std::vector<Editor::Handle> Editor::visibleHandles() const {
             const auto paragraph = groupAt(paragraphs, source);
             if (paragraph == previous || source < paragraphs[paragraph].start || source > paragraphs[paragraph].end) continue;
             const auto* fold = projection_.foldCovering(source);
-            if (fold && (paragraphs[paragraph].start != fold->section || source != fold->section)) continue;
+            if (fold && paragraphs[paragraph].start != fold->section) continue;
             previous = paragraph;
             handles.push_back({paragraph, index, false, {std::max(rail.left, rail.right - scale(22)), y, rail.right, bottom}});
             if (!IsRectEmpty(&higherRail) && structure.sectionHandle(paragraph)) {
@@ -1283,12 +1287,12 @@ void Editor::drawPlainPageBreaks(HDC dc) {
     const int marginLine = (margin.left + margin.right) / 2;
     const int edge = settings_.wrap ? wrapGuideEdge() : canvasWidth_;
     // Extend from the two painted guides by the same amount.
-    const int extension = std::max(0, std::min({scale(28), marginLine,
-        settings_.wrap ? canvasWidth_ - edge : scale(28)}));
+    const int extension = scale(sectionGutterWidth);
     const int left = marginLine - extension;
-    const int right = std::min(canvasWidth_, edge + extension);
+    const int right = edge + (settings_.wrap ? extension : 0);
+    if (left >= right) return;
     const auto saved = SaveDC(dc);
-    IntersectClipRect(dc, left, canvasTop(), right, canvasHeight_);
+    IntersectClipRect(dc, left, canvasTop(), std::min(right, canvasWidth_), canvasHeight_);
     int lastY = -1;
     const auto draw = [&](Offset start, COLORREF ink) {
         const auto displayed = projection_.toDisplay(start);
@@ -1303,6 +1307,7 @@ void Editor::drawPlainPageBreaks(HDC dc) {
         const int width = dashes == 1 ? length : scale(17);
         for (int n = 0; n < dashes; ++n) {
             const int x = left + (dashes == 1 ? 0 : MulDiv(n, length - width, dashes - 1));
+            if (x >= canvasWidth_) break;
             stroke(dc, ink, x, y, x + width, y);
         }
         return true;
