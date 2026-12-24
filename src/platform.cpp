@@ -424,6 +424,13 @@ Settings Settings::load(const std::filesystem::path& path) {
     }
     if (importNewPresets) {
         const Settings defaults;
+        StructureAnalysis oldBalanced;
+        oldBalanced.multipliers = {10, 10, 10, 10, 10, 10, 3};
+        oldBalanced.shortWords = 8;
+        oldBalanced.enabled.back() = false;
+        oldBalanced.blankCapEnabled.fill(false);
+        for (auto& preset : settings.analysisPresets)
+            if (preset.name == L"Balanced" && preset.rules == oldBalanced) preset.rules = defaults.analysis;
         for (const auto& preset : std::span(defaults.analysisPresets).last(2)) {
             const auto exists = std::any_of(settings.analysisPresets.begin(), settings.analysisPresets.end(), [&](const auto& current) {
                 return CompareStringOrdinal(current.name.c_str(), -1, preset.name.c_str(), -1, TRUE) == CSTR_EQUAL;

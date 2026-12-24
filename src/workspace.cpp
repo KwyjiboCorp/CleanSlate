@@ -219,6 +219,7 @@ void Editor::setEditText(std::wstring_view text) {
 }
 
 void Editor::syncInput(Range display, Offset caret) {
+    std::wstring nativePlainText;
     std::wstring_view text;
     if (settings_.paged) {
         const auto& page = pages()[activePage_];
@@ -234,6 +235,13 @@ void Editor::syncInput(Range display, Offset caret) {
         const auto end = std::min(projected.size(), block + 2 * radius);
         inputRange_ = {start, nextGlyph(projected, end)};
         text = segment(projected, inputRange_);
+        if (text.find(pageBreakCharacter) != text.npos) {
+            // Rich Edit sees a line boundary at the same offset. CleanSlate
+            // keeps the form feed in its document and pagination models.
+            nativePlainText.assign(text);
+            std::replace(nativePlainText.begin(), nativePlainText.end(), pageBreakCharacter, L'\n');
+            text = nativePlainText;
+        }
     }
     inputPaged_ = settings_.paged;
     inputPage_ = activePage_;
