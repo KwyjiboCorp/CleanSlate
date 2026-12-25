@@ -265,16 +265,18 @@ void Editor::anchorCaretY(std::optional<LONG> y) {
 
 void Editor::beginAutoscroll(POINT point) {
     if (!scrollbar(true).limit && !scrollbar(false).limit) return;
-    autoscroll_ = Autoscroll{point, GetTickCount64()};
+    autoscroll_ = Autoscroll{point, std::chrono::steady_clock::now()};
     if (!drag_) SetCapture(workspace_);
-    SetTimer(window_, autoscrollTimer, 16, nullptr);
+    SetTimer(window_, autoscrollTimer, USER_TIMER_MINIMUM, nullptr);
     repaintGutter();
 }
 
 void Editor::endAutoscroll() {
     if (!autoscroll_) return;
+    const POINT stop{viewportScroll_.x + std::lround(autoscroll_->x), viewportScroll_.y + std::lround(autoscroll_->y)};
     autoscroll_.reset();
     KillTimer(window_, autoscrollTimer);
+    scrollTo(stop);
     if (!drag_ && GetCapture() == workspace_) ReleaseCapture();
     refreshWorkspaceCursor();
     repaintGutter();
@@ -287,26 +289,50 @@ void Editor::tickAutoscroll() {
         return;
     }
     auto& scroll = *autoscroll_;
-    const auto tick = GetTickCount64();
-    const auto elapsed = std::min<ULONGLONG>(tick - scroll.updated, 50);
+    const auto tick = std::chrono::steady_clock::now();
+    const auto elapsed = std::min(0.05, std::chrono::duration<double>(tick - scroll.updated).count());
     scroll.updated = tick;
     POINT pointer{};
     GetCursorPos(&pointer);
     ScreenToClient(workspace_, &pointer);
-    const auto distance = [&](LONG delta, double& remainder) {
-        const auto magnitude = std::max<LONG>(0, std::abs(delta) - scale(9));
-        if (!magnitude) remainder = 0.0;
-        const auto speed = std::min(24.0 * magnitude, static_cast<double>(scale(2000)));
-        remainder += std::copysign(speed, static_cast<double>(delta)) * elapsed / 1000.0;
-        const auto step = static_cast<LONG>(remainder);
-        remainder -= step;
-        return step;
+    const auto advance = [&](LONG delta, LONG current, int limit, double& fraction) {
+        const auto magnitude = std::max<LONG>(0, std::abs(delta) - scale(9)) * 96.0 / dpi_;
+        // Use a gentle ramp within the first few pixels for reading, then accelerate.
+        const auto speed = std::min(2000.0, magnitude * (2.8 + 0.30 * magnitude)) * dpi_ / 96.0;
+        const auto next = std::clamp(current + fraction + std::copysign(speed, static_cast<double>(delta)) * elapsed,
+            0.0, static_cast<double>(limit));
+        const auto whole = static_cast<LONG>(next);
+        fraction = next - whole;
+        return whole;
     };
     SetCursor(autoscrollCursor(pointer));
     const auto before = viewportScroll_;
-    scrollTo({before.x + distance(pointer.x - scroll.origin.x, scroll.x),
-              before.y + distance(pointer.y - scroll.origin.y, scroll.y)});
+    const auto oldX = scroll.x, oldY = scroll.y;
+    const POINT next{advance(pointer.x - scroll.origin.x, before.x, scrollbar(true).limit, scroll.x),
+                     advance(pointer.y - scroll.origin.y, before.y, scrollbar(false).limit, scroll.y)};
+    const bool fractionChanged = oldX != scroll.x || oldY != scroll.y;
+    scrollTo(next);
     if (drag_ && (before.x != viewportScroll_.x || before.y != viewportScroll_.y)) dragTo(pointer);
+    if (fractionChanged) repaintGutter();
+}
+
+void Editor::compositeAutoscroll(HDC target, HDC scene) const {
+    const auto x = autoscroll_->x, y = autoscroll_->y;
+    const auto top = canvasTop();
+    const auto height = canvasHeight_ - top, width = canvasWidth_;
+    BitBlt(target, 0, 0, workspaceWidth_, workspaceHeight_, scene, 0, 0, SRCCOPY);
+    // Interpolate the four neighboring canvas pixels. The controls are drawn afterwards.
+    double weight = (1.0 - x) * (1.0 - y);
+    const auto sample = [&](int dx, int dy, double part) {
+        if (part <= 0.0 || width <= dx || height <= dy) return;
+        weight += part;
+        const auto alpha = static_cast<BYTE>(std::lround(part * 255 / weight));
+        AlphaBlend(target, 0, top, width - dx, height - dy, scene, dx, top + dy,
+            width - dx, height - dy, BLENDFUNCTION{AC_SRC_OVER, 0, alpha, 0});
+    };
+    sample(1, 0, x * (1.0 - y));
+    sample(0, 1, (1.0 - x) * y);
+    sample(1, 1, x * y);
 }
 
 HCURSOR Editor::autoscrollCursor(POINT pointer) {
@@ -367,8 +393,9 @@ void Editor::scrollTo(POINT position) {
     position.x = std::clamp<LONG>(position.x, 0, scrollbar(true).limit);
     position.y = std::clamp<LONG>(position.y, 0, scrollbar(false).limit);
     if (viewportScroll_.x == position.x && viewportScroll_.y == position.y) return;
+    const bool across = viewportScroll_.x != position.x;
     viewportScroll_ = position;
-    refreshToolbar();
+    if (across) refreshToolbar();
     positionComposition();
     if (settings_.hierarchyScore != CountVisibility::hidden) updateIndicators();
     repaintGutter();

@@ -36,8 +36,6 @@ void Editor::layout() {
         if (uiFont_) DeleteObject(uiFont_);
         uiFont_ = CreateFontW(-scale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        if (symbolPreviewFont_) DeleteObject(symbolPreviewFont_);
-        symbolPreviewFont_ = editorFont(std::max(1, scale(25)));
         uiDpi_ = dpi_;
     }
 
@@ -484,7 +482,10 @@ LRESULT Editor::editMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_PRINT: case WM_PRINTCLIENT: return 0;
     case WM_NCHITTEST: return HTTRANSPARENT;
     }
-    if (message == WM_SETFOCUS) resetCaretBlink();
+    if (message == WM_SETFOCUS) {
+        symbolInsertionTarget_ = nullptr;
+        resetCaretBlink();
+    }
     if (message == WM_KILLFOCUS) {
         KillTimer(window_, caretTimer);
         repaintGutter();
@@ -810,7 +811,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_LBUTTONDBLCLK: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (!placement_ && toolHit(point).part != ToolPart::none) return 0;
+        if (!placement_ && toolbarDoubleClick(point)) return 0;
         if (placementPress(point)) return 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         const auto handle = handleAt(point);
@@ -873,6 +874,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_MOUSEMOVE: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (toolbarMove(point)) return 0;
         if (symbolScrollGrab_) scrollSymbolsToPointer(point);
         else if (placement_ && placement_->grab) placementDrag(point);
         else if (wrapGrab_) moveWrapGrip(point);
@@ -904,6 +906,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         repaintHandles();
         return 0;
     case WM_LBUTTONUP:
+        if (toolbarRelease({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) return 0;
         if (symbolScrollGrab_) {
             symbolScrollGrab_ = false;
             ReleaseCapture();
@@ -952,7 +955,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 if (placementContains(point)) openPlacementMenu(point);
                 else finishPlacement(false);
             } else {
-                if (toolHit(point).part != ToolPart::none) return 0;
+                if (toolbarContextMenu(point)) return 0;
                 const auto wrap = wrapGrip();
                 if (PtInRect(&wrap, point)) openWrapMenu(point);
                 else if (handleAt(point)) openFoldMenu(point);
@@ -963,6 +966,11 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
         symbolScrollGrab_ = false;
+        symbolPress_.reset();
+        if (toolbarGrab_) {
+            toolbarGrab_.reset();
+            saveSettings();
+        }
         endAutoscroll();
         if (placement_) {
             placement_->grab.reset();
@@ -1002,6 +1010,10 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 return TRUE;
             }
             const auto tool = toolHit(point);
+            if (toolbarGrab_ || tool.part == ToolPart::handle) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                return TRUE;
+            }
             if (tool.part != ToolPart::none && !marginGrab_ && !wrapGrab_) {
                 const bool field = tool.part == ToolPart::query || tool.part == ToolPart::replacement || tool.part == ToolPart::filterField;
                 SetCursor(LoadCursorW(nullptr, field ? IDC_IBEAM : tool.part == ToolPart::panel ? IDC_ARROW : IDC_HAND));
@@ -1518,8 +1530,21 @@ void Editor::drawHandles(HDC dc) {
 
 void Editor::renderWorkspace() {
     Paint paint(workspace_, workspaceBuffer_);
-    const auto dc = paint.dc;
+    const bool interpolate = autoscroll_ && (autoscroll_->x != 0.0 || autoscroll_->y != 0.0) &&
+        autoscrollBuffer_.reserve(paint.dc, workspaceWidth_, workspaceHeight_);
+    auto dc = interpolate ? autoscrollBuffer_.dc : paint.dc;
+    const auto scene = interpolate ? SaveDC(dc) : 0;
     const auto color = palette();
+    const auto drawGuides = [&](HDC target) {
+        const auto grip = marginGrip();
+        const auto x = (grip.left + grip.right) / 2;
+        stroke(target, marginGrab_ ? color.accent : color.line, x, canvasTop(), x, canvasHeight_);
+        const auto wrap = wrapGrip();
+        if (!IsRectEmpty(&wrap)) {
+            const auto edge = (wrap.left + wrap.right) / 2;
+            stroke(target, wrapGrab_ ? color.accent : color.line, edge, canvasTop(), edge, canvasHeight_);
+        }
+    };
     fill(dc, paint.bounds, settings_.paged ? color.desk : color.canvas);
     if (settings_.paged) {
         const auto clip = SaveDC(dc);
@@ -1535,14 +1560,7 @@ void Editor::renderWorkspace() {
     } else {
         if (drag_ && drag_->moved) drawDragBlocks(dc);
         else drawFoldBlocks(dc, plainBody(), nullptr);
-        const auto grip = marginGrip();
-        const auto x = (grip.left + grip.right) / 2;
-        stroke(dc, marginGrab_ ? color.accent : color.line, x, canvasTop(), x, canvasHeight_);
-        const auto wrap = wrapGrip();
-        if (!IsRectEmpty(&wrap)) {
-            const auto edge = (wrap.left + wrap.right) / 2;
-            stroke(dc, wrapGrab_ ? color.accent : color.line, edge, canvasTop(), edge, canvasHeight_);
-        }
+        if (!interpolate) drawGuides(dc);
         if (!drag_ || !drag_->moved) {
             const auto body = plainBody();
             if (!placement_) drawPlainPageBreaks(dc);
@@ -1578,6 +1596,12 @@ void Editor::renderWorkspace() {
         drawHandles(dc);
     }
     drawDrag(dc, false);
+    if (interpolate) {
+        RestoreDC(dc, scene);
+        compositeAutoscroll(paint.dc, dc);
+        dc = paint.dc;
+        if (!settings_.paged) drawGuides(dc);
+    }
     drawScrollbars(dc);
     drawTextDrop(dc);
     drawPlacement(dc);

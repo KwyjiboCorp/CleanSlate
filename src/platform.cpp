@@ -349,6 +349,12 @@ Settings Settings::load(const std::filesystem::path& path) {
             settings.workflow.dragCollapsePercent = static_cast<int>(std::clamp(std::wcstol(value.c_str(), nullptr, 10), 1L, 100L));
         else if (name == L"ToolbarPosition")
             settings.toolbar.position = value == L"WorkspaceEdge" ? ToolbarPosition::workspaceEdge : ToolbarPosition::followWrapping;
+        else if (name == L"ToolbarOffset") {
+            wchar_t* end = nullptr;
+            const auto offset = std::wcstol(value.c_str(), &end, 10);
+            if (end != value.c_str() && !*end) settings.toolbar.offset = static_cast<int>(std::clamp(offset, 0L, 1000L));
+        } else if (name == L"ToolPanelOutlines") settings.toolbar.outlined = value == L"On";
+        else if (name == L"ToolPanelHeaders") settings.toolbar.headers = value == L"On";
         else if (name == L"ToolbarOrder" || name == L"HiddenTools") {
             std::wistringstream tokens(value);
             std::array<bool, toolCount> seen{};
@@ -483,6 +489,9 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (hierarchyScore == CountVisibility::hidden) changes += L"HierarchyScore=Off\r\n";
     else if (hierarchyScore == CountVisibility::always) changes += L"HierarchyScore=Always\r\n";
     if (toolbar.position == ToolbarPosition::workspaceEdge) changes += L"ToolbarPosition=WorkspaceEdge\r\n";
+    if (toolbar.offset) changes += L"ToolbarOffset=" + std::to_wstring(toolbar.offset) + L"\r\n";
+    if (toolbar.outlined) changes += L"ToolPanelOutlines=On\r\n";
+    if (toolbar.headers) changes += L"ToolPanelHeaders=On\r\n";
     if (toolbar.order != ToolbarSettings{}.order) {
         changes += L"ToolbarOrder=";
         for (const auto tool : toolbar.order) {

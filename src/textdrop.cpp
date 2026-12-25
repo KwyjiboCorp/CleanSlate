@@ -1,6 +1,9 @@
 #include "editor.hpp"
 
 #include <ole2.h>
+#include <shlobj.h>
+
+#include <cstring>
 
 #include <algorithm>
 #include <limits>
@@ -42,6 +45,82 @@ std::wstring readTextDrop(IDataObject& data, CLIPFORMAT format) {
     if (count) MultiByteToWideChar(CP_ACP, 0, start, static_cast<int>(length), result.data(), count);
     return normalize(result);
 }
+class UnicodeDrag final : public IDataObject, public IDropSource {
+public:
+    explicit UnicodeDrag(std::wstring text) : text_(std::move(text)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (id == IID_IUnknown || id == IID_IDataObject) *object = static_cast<IDataObject*>(this);
+        else if (id == IID_IDropSource) *object = static_cast<IDropSource*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto count = --references_;
+        if (!count) delete this;
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
+        if (!format) return E_POINTER;
+        if (format->cfFormat != CF_UNICODETEXT) return DV_E_FORMATETC;
+        if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
+        if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+        return format->lindex == -1 ? S_OK : DV_E_LINDEX;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* data) override {
+        if (!data) return E_POINTER;
+        *data = {};
+        const auto result = QueryGetData(format);
+        if (FAILED(result)) return result;
+        const auto bytes = (text_.size() + 1) * sizeof(wchar_t);
+        const auto memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (!memory) return E_OUTOFMEMORY;
+        const auto destination = GlobalLock(memory);
+        if (!destination) {
+            GlobalFree(memory);
+            return E_OUTOFMEMORY;
+        }
+        std::memcpy(destination, text_.c_str(), bytes);
+        GlobalUnlock(memory);
+        data->tymed = TYMED_HGLOBAL;
+        data->hGlobal = memory;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD direction, IEnumFORMATETC** formats) override {
+        if (direction != DATADIR_GET) return E_NOTIMPL;
+        auto format = textFormat(CF_UNICODETEXT);
+        return SHCreateStdEnumFmtEtc(1, &format, formats);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* canonical) override {
+        if (!canonical) return E_POINTER;
+        canonical->ptd = nullptr;
+        return DATA_S_SAMEFORMATETC;
+    }
+    HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return OLE_E_ADVISENOTSUPPORTED; }
+
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL escape, DWORD keys) override {
+        if (escape || (keys & MK_RBUTTON)) return DRAGDROP_S_CANCEL;
+        return keys & MK_LBUTTON ? S_OK : DRAGDROP_S_DROP;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+
+private:
+    std::wstring text_;
+    ULONG references_{1};
+};
 } // namespace
 
 class TextDropTarget final : public IDropTarget {
@@ -88,6 +167,7 @@ public:
         try {
             POINT local{point.x, point.y};
             ScreenToClient(editor_.workspace_, &local);
+            field_.reset();
             const auto bar = WindowFromPoint({point.x, point.y});
             if (!format_ || !operation || editor_.busy() || editor_.drag_ || editor_.textDrag_ || editor_.rolled_ ||
                 bar == editor_.header_ || bar == editor_.status_) {
@@ -98,6 +178,14 @@ public:
                 }
             } else if (editor_.placement_) {
                 if (editor_.textUnder(local)) *effect = operation;
+            } else if (editor_.toolHit(local).part != Editor::ToolPart::none) {
+                field_ = editor_.toolFieldAt(local);
+                if (field_) *effect = operation;
+                editor_.dropPointer_ = {-1, -1};
+                if (editor_.textDrop_) {
+                    editor_.textDrop_.reset();
+                    editor_.repaintGutter();
+                }
             } else if (editor_.previewTextDrop(local)) {
                 *effect = operation;
             }
@@ -111,6 +199,7 @@ public:
     HRESULT STDMETHODCALLTYPE DragLeave() override {
         editor_.clearTextDrop();
         format_ = 0;
+        field_.reset();
         return S_OK;
     }
 
@@ -122,11 +211,12 @@ public:
         }
         const auto over = DragOver(keys, point, effect);
         const auto target = editor_.textDrop_;
+        const auto field = std::exchange(field_, std::nullopt);
         const auto format = std::exchange(format_, 0);
         editor_.clearTextDrop();
         if (FAILED(over)) return over;
         if (!effect) return E_POINTER;
-        if (!target || !data || *effect == DROPEFFECT_NONE) {
+        if ((!target && !field) || !data || *effect == DROPEFFECT_NONE) {
             *effect = DROPEFFECT_NONE;
             return S_OK;
         }
@@ -134,7 +224,13 @@ public:
             const auto inserted = readTextDrop(*data, format);
             if (inserted.empty()) {
                 *effect = DROPEFFECT_NONE;
+            } else if (field) {
+                POINT local{point.x, point.y};
+                ScreenToClient(editor_.workspace_, &local);
+                editor_.insertIntoToolField(*field, inserted, local);
             } else {
+                editor_.releaseToolInput(true);
+                SetFocus(editor_.edit_);
                 editor_.clearMultipleSelection();
                 editor_.replace({target->offset, target->offset}, inserted, false, target->page);
             }
@@ -149,7 +245,16 @@ private:
     Editor& editor_;
     ULONG references_{1};
     CLIPFORMAT format_{};
+    std::optional<Editor::ToolField> field_;
 };
+
+void Editor::dragUnicodeText(std::wstring text) {
+    auto* drag = new UnicodeDrag(std::move(text));
+    DWORD effect{};
+    DoDragDrop(drag, drag, DROPEFFECT_COPY, &effect);
+    drag->Release();
+    refreshWorkspaceCursor();
+}
 
 void Editor::registerTextDrops() {
     const auto target = new TextDropTarget(*this);

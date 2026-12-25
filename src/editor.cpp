@@ -356,6 +356,8 @@ LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (foldFont_) DeleteObject(foldFont_);
         if (measureFont_) DeleteObject(measureFont_);
         if (symbolPreviewFont_) DeleteObject(symbolPreviewFont_);
+        if (toolFont_) DeleteObject(toolFont_);
+        if (symbolGridFont_) DeleteObject(symbolGridFont_);
         for (auto cursor : autoscrollCursors_) if (cursor) DestroyCursor(cursor);
         PostQuitMessage(0);
         return 0;
@@ -410,7 +412,7 @@ void Editor::initialize() {
     reset();
     setCleanMode(settings_.defaultClean);
     registerTextDrops();
-    SetTimer(window_, toolbarTimer, 30, nullptr);
+    SetTimer(window_, toolbarTimer, 16, nullptr);
 }
 
 bool Editor::preTranslate(const MSG& message) {
@@ -1181,6 +1183,8 @@ void initializeToolbarSettings(HWND dialog, SettingsDraft& draft) {
     for (const auto text : {L"Follow wrapping line", L"Workspace edge"})
         SendMessageW(placement, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     SendMessageW(placement, CB_SETCURSEL, static_cast<WPARAM>(draft.toolbar.position), 0);
+    CheckDlgButton(dialog, IDC_TOOLBAR_OUTLINES, draft.toolbar.outlined ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_TOOLBAR_HEADERS, draft.toolbar.headers ? BST_CHECKED : BST_UNCHECKED);
     const auto list = GetDlgItem(dialog, IDC_TOOLBAR_LIST);
     SendMessageW(list, LB_SETITEMHEIGHT, 0, MulDiv(34, GetDpiForWindow(dialog), 96));
     for (const auto tool : draft.toolbar.order)
@@ -1362,7 +1366,7 @@ void displaySettingsPage(HWND dialog, int page) {
             (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 24);
         const auto firstToolKey = IDC_KEYS_FIRST + static_cast<int>(index(Action::find));
         const auto endToolKey = IDC_KEYS_FIRST + static_cast<int>(actionCount);
-        const bool toolbar = (id >= IDC_TOOLBAR_POSITION && id <= IDC_TOOLBAR_SHORTCUTS) ||
+        const bool toolbar = (id >= IDC_TOOLBAR_POSITION && id <= IDC_TOOLBAR_HEADERS) ||
             (id >= IDC_TOOLBAR_KEY_LABEL_FIRST && id < IDC_TOOLBAR_KEY_LABEL_FIRST + endToolKey - firstToolKey) ||
             (id >= firstToolKey && id < endToolKey);
         ShowWindow(child, page == (toolbar ? 2 : behavior ? 1 : 0) ? SW_SHOWNA : SW_HIDE);
@@ -1685,6 +1689,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         }
         changes.analysis = *rules;
         changes.toolbar = draft->toolbar;
+        changes.toolbar.outlined = IsDlgButtonChecked(dialog, IDC_TOOLBAR_OUTLINES) == BST_CHECKED;
+        changes.toolbar.headers = IsDlgButtonChecked(dialog, IDC_TOOLBAR_HEADERS) == BST_CHECKED;
         changes.toolbar.position = SendDlgItemMessageW(dialog, IDC_TOOLBAR_POSITION, CB_GETCURSEL, 0, 0) == 1 ?
             ToolbarPosition::workspaceEdge : ToolbarPosition::followWrapping;
         changes.plainPageBreaks = IsDlgButtonChecked(dialog, IDC_PLAIN_PAGE_BREAKS) == BST_CHECKED;

@@ -133,80 +133,85 @@ void Editor::loadSymbols() {
             }
         }
     }
+    constexpr std::u32string_view writing = U"‘’“”«»‐‑–—…•·§¶©®™°×− ";
+    for (const auto code : writing) {
+        const auto item = std::lower_bound(symbols_.begin(), symbols_.end(), code,
+            [](const Symbol& symbol, char32_t value) { return symbol.code < value; });
+        if (item != symbols_.end() && item->code == code)
+            favoriteSymbols_.push_back(static_cast<std::size_t>(item - symbols_.begin()));
+    }
     filterSymbols();
 }
 
 void Editor::filterSymbols() {
-    const auto& query = toolText_[static_cast<std::size_t>(ToolField::symbolFilter)];
-    const std::wstring_view filter = symbolFilterOpen_ ? std::wstring_view(query) : std::wstring_view{};
-    symbolMatches_.clear();
-    for (std::size_t n = 0; n < symbols_.size(); ++n) {
+    const auto& filter = toolText_[static_cast<std::size_t>(ToolField::symbolFilter)];
+    const auto matches = [&](std::size_t n) {
         const auto& symbol = symbols_[n];
-        if (filter.empty() || FindStringOrdinal(FIND_FROMSTART, symbol.name.data(),
-            static_cast<int>(symbol.name.size()), filter.data(), static_cast<int>(filter.size()), TRUE) >= 0) {
+        return filter.empty() || FindStringOrdinal(FIND_FROMSTART, symbol.name.data(),
+            static_cast<int>(symbol.name.size()), filter.data(), static_cast<int>(filter.size()), TRUE) >= 0;
+    };
+    favoriteMatches_.clear();
+    std::copy_if(favoriteSymbols_.begin(), favoriteSymbols_.end(), std::back_inserter(favoriteMatches_), matches);
+    symbolMatches_.clear();
+    for (std::size_t n = 0; n < symbols_.size(); ++n)
+        if (std::find(favoriteSymbols_.begin(), favoriteSymbols_.end(), n) == favoriteSymbols_.end() && matches(n))
             symbolMatches_.push_back(n);
-        }
-    }
     symbolTop_ = symbolWheel_ = 0;
-    symbolPreview_.reset();
+    if (symbolPreview_ && matches(*symbolPreview_)) return;
+    if (!favoriteMatches_.empty()) symbolPreview_ = favoriteMatches_.front();
+    else if (!symbolMatches_.empty()) symbolPreview_ = symbolMatches_.front();
+    else symbolPreview_.reset();
 }
 
 int Editor::symbolColumns(const ToolLayout& layout) const {
-    return std::clamp(static_cast<int>((layout.symbolGrid.right - layout.symbolGrid.left) / scale(24)), 3, 8);
+    const auto grid = toolControl(layout, Tool::symbols, ToolPart::grid);
+    return std::clamp(static_cast<int>((grid.right - grid.left) / layout.unit(29)), 2, 10);
+}
+
+int Editor::symbolRowCount(int columns) const {
+    const auto rows = [columns](const auto& items) {
+        return items.empty() ? 0 : 1 + static_cast<int>((items.size() + columns - 1) / columns);
+    };
+    return rows(favoriteMatches_) + rows(symbolMatches_);
+}
+
+std::optional<std::size_t> Editor::symbolGridItem(int row, int column, int columns) const {
+    const auto favorites = favoriteMatches_.empty() ? 0 : 1 + static_cast<int>((favoriteMatches_.size() + columns - 1) / columns);
+    const auto& items = row < favorites ? favoriteMatches_ : symbolMatches_;
+    if (row >= favorites) row -= favorites;
+    if (row < 1) return {};
+    const auto offset = static_cast<std::size_t>((row - 1) * columns + column);
+    return offset < items.size() ? std::optional{items[offset]} : std::nullopt;
 }
 
 int Editor::symbolScrollLimit(const ToolLayout& layout) const {
-    if (IsRectEmpty(&layout.symbolGrid)) return 0;
-    const auto columns = symbolColumns(layout);
-    const auto rows = static_cast<int>((symbolMatches_.size() + columns - 1) / columns);
-    const auto shown = std::max(1L, (layout.symbolGrid.bottom - layout.symbolGrid.top) / scale(cellHeight));
-    return std::max(0, rows - static_cast<int>(shown));
+    const auto grid = toolControl(layout, Tool::symbols, ToolPart::grid);
+    if (IsRectEmpty(&grid)) return 0;
+    const auto shown = std::max(1L, (grid.bottom - grid.top) / layout.unit(cellHeight));
+    return std::max(0, symbolRowCount(symbolColumns(layout)) - static_cast<int>(shown));
 }
 
-RECT Editor::symbolCell(const ToolLayout& layout, std::size_t item, bool enlarged) const {
-    const auto& grid = layout.symbolGrid;
+std::optional<std::size_t> Editor::symbolAt(const ToolLayout& layout, POINT point) const {
+    const auto grid = toolControl(layout, Tool::symbols, ToolPart::grid);
+    if (!PtInRect(&grid, point)) return {};
     const auto columns = symbolColumns(layout);
-    const auto first = static_cast<std::size_t>(symbolTop_) * columns;
-    if (item < first || IsRectEmpty(&grid)) return {};
-    const auto column = static_cast<int>((item - first) % columns);
-    const auto row = static_cast<int>((item - first) / columns);
-    const auto width = static_cast<int>(grid.right - grid.left);
-    const auto y = grid.top + row * scale(cellHeight);
-    if (y >= grid.bottom) return {};
-    RECT cell{grid.left + MulDiv(width, column, columns), y,
-        grid.left + MulDiv(width, column + 1, columns), y + scale(cellHeight)};
-    if (enlarged) InflateRect(&cell, scale(7), scale(6));
-    IntersectRect(&cell, &cell, &grid);
-    return cell;
-}
-
-std::optional<std::size_t> Editor::symbolAt(const ToolLayout& layout, POINT point, bool enlarged) const {
-    if (!PtInRect(&layout.symbolGrid, point)) return {};
-    if (enlarged && symbolPreview_) {
-        const auto preview = symbolCell(layout, *symbolPreview_, true);
-        if (PtInRect(&preview, point)) return symbolPreview_;
-    }
-    const auto& grid = layout.symbolGrid;
-    const auto columns = symbolColumns(layout);
-    const auto width = grid.right - grid.left;
-    const auto column = std::clamp(static_cast<int>((point.x - grid.left) * columns / width), 0, columns - 1);
-    const auto row = symbolTop_ + (point.y - grid.top) / scale(cellHeight);
-    const auto item = static_cast<std::size_t>(row) * columns + column;
-    return item < symbolMatches_.size() ? std::optional{item} : std::nullopt;
+    const auto column = std::clamp(static_cast<int>((point.x - grid.left) * columns / (grid.right - grid.left)), 0, columns - 1);
+    const auto row = symbolTop_ + (point.y - grid.top) / layout.unit(cellHeight);
+    return symbolGridItem(row, column, columns);
 }
 
 void Editor::scrollSymbolsToPointer(POINT point) {
     const auto layout = toolbarLayout();
-    const auto rail = layout.symbolRail;
+    const auto rail = toolControl(layout, Tool::symbols, ToolPart::gridScroll);
     const auto height = rail.bottom - rail.top;
     const auto limit = symbolScrollLimit(layout);
     if (height <= 0 || !limit) return;
     symbolTop_ = std::clamp(MulDiv(point.y - rail.top, limit, height), 0, limit);
-    symbolPreview_.reset();
     refreshToolbar();
 }
 
 bool Editor::toolbarWheel(WPARAM wParam, LPARAM lParam) {
+    if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) return false;
     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     ScreenToClient(workspace_, &point);
     const auto layout = toolbarLayout();
@@ -217,76 +222,143 @@ bool Editor::toolbarWheel(WPARAM wParam, LPARAM lParam) {
     symbolWheel_ %= WHEEL_DELTA;
     if (delta) {
         symbolTop_ = std::clamp(symbolTop_ - 3 * delta, 0, symbolScrollLimit(layout));
-        symbolPreview_.reset();
         refreshToolbar();
     }
     return true;
 }
 
 void Editor::drawSymbolGrid(HDC dc, const ToolLayout& layout, POINT pointer) {
-    const auto& grid = layout.symbolGrid;
-    const auto columns = symbolColumns(layout);
+    const auto u = [&](int size) { return layout.unit(size); };
+    const auto grid = toolControl(layout, Tool::symbols, ToolPart::grid);
+    const auto key = toolControl(layout, Tool::symbols, ToolPart::symbolPreview);
     const auto colors = palette();
-    const auto hovered = symbolAt(layout, pointer, true);
-    const auto visible = std::max(0L, (grid.bottom - grid.top + scale(cellHeight) - 1) / scale(cellHeight));
-    const auto from = static_cast<std::size_t>(symbolTop_) * columns;
-    const auto to = std::min(symbolMatches_.size(), from + static_cast<std::size_t>(visible) * columns);
-    const auto draw = [&](std::size_t item, bool expanded) {
-        auto box = symbolCell(layout, item, expanded);
-        if (IsRectEmpty(&box)) return;
-        InflateRect(&box, -scale(1), -scale(1));
-        roundRect(dc, box, scale(5), expanded ? colors.selection : hovered == item ? colors.hover : colors.canvas);
-        const auto previous = SelectObject(dc, expanded ? symbolPreviewFont_ : measureFont_);
-        const auto code = symbols_[symbolMatches_[item]].code;
-        const auto text = glyphText(code);
-        SetTextColor(dc, expanded ? colors.accent : colors.ink);
+    const auto hovered = symbolAt(layout, pointer);
+    const auto glyph = [&](std::size_t item, RECT box, HFONT font, COLORREF ink) {
+        const auto previous = SelectObject(dc, font);
+        const auto code = symbols_[item].code;
+        const auto text = code == U' ' || code == U' ' ? L"␣" : glyphText(code);
+        SetTextColor(dc, ink);
         DrawTextW(dc, text.data(), static_cast<int>(text.size()), &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, previous);
     };
-    for (auto item = from; item < to; ++item)
-        if (symbolPreview_ != item) draw(item, false);
-    if (symbolPreview_ && *symbolPreview_ >= from && *symbolPreview_ < to)
-        draw(*symbolPreview_, true);
 
-    const auto limit = symbolScrollLimit(layout);
-    if (limit) {
-        const auto& rail = layout.symbolRail;
-        roundRect(dc, rail, scale(4), colors.line);
-        const auto height = static_cast<int>(rail.bottom - rail.top);
-        const auto thumb = std::min(height, std::max(scale(9), MulDiv(height, static_cast<int>(visible), limit + static_cast<int>(visible))));
-        const auto y = rail.top + MulDiv(height - thumb, symbolTop_, limit);
-        roundRect(dc, {rail.left, y, rail.right, y + thumb}, scale(4), colors.muted);
+    if (!IsRectEmpty(&key)) {
+        auto bottom = key;
+        bottom.top += u(3);
+        roundRect(dc, bottom, u(6), colors.line);
+        auto cap = key;
+        cap.bottom -= u(3);
+        roundRect(dc, cap, u(6), PtInRect(&cap, pointer) ? colors.selection : colors.canvas);
+        if (symbolPreview_) glyph(*symbolPreview_, cap, symbolPreviewFont_, colors.ink);
     }
-    auto footer = layout.symbolFooter;
-    footer.left += scale(25);
-    std::wstring summary;
-    if (const auto item = hovered ? hovered : symbolPreview_; item && *item < symbolMatches_.size()) {
-        const auto& symbol = symbols_[symbolMatches_[*item]];
-        summary = symbol.name;
-        const auto shortcut = symbolShortcut(symbol.code, settings_);
-        if (!shortcut.empty()) {
-            SIZE extent{};
-            const auto hotkey = L"[" + shortcut + L"]";
-            GetTextExtentPoint32W(dc, hotkey.c_str(), static_cast<int>(hotkey.size()), &extent);
-            auto keyBounds = footer;
-            keyBounds.left = std::max(footer.left, footer.right - extent.cx);
-            SetTextColor(dc, colors.muted);
-            DrawTextW(dc, hotkey.c_str(), static_cast<int>(hotkey.size()), &keyBounds, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            footer.right = keyBounds.left - scale(5);
-        }
-    } else summary = symbolMatches_.empty() ? L"No matching symbols" : L"Click to preview";
+    const auto describe = symbolPreview_ ? symbolPreview_ : hovered;
+    auto name = layout.symbolName;
+    auto description = describe ? symbols_[*describe].name : L"No matching symbols";
+    if (describe) {
+        const auto shortcut = symbolShortcut(symbols_[*describe].code, settings_);
+        if (!shortcut.empty()) description += L" [" + shortcut + L"]";
+    }
     SetTextColor(dc, colors.muted);
-    DrawTextW(dc, summary.c_str(), static_cast<int>(summary.size()), &footer,
+    DrawTextW(dc, description.c_str(), static_cast<int>(description.size()), &name,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    if (IsRectEmpty(&grid)) return;
+    const auto columns = symbolColumns(layout);
+    const auto pitch = u(cellHeight);
+    const auto visible = std::max(0L, (grid.bottom - grid.top + pitch - 1) / pitch);
+    const auto rows = symbolRowCount(columns);
+    const auto favorites = favoriteMatches_.empty() ? 0 : 1 + static_cast<int>((favoriteMatches_.size() + columns - 1) / columns);
+    const auto saved = SaveDC(dc);
+    IntersectClipRect(dc, grid.left, grid.top, grid.right, grid.bottom);
+    for (int row = symbolTop_; row < rows && row < symbolTop_ + visible; ++row) {
+        const auto y = grid.top + (row - symbolTop_) * pitch;
+        if ((row == 0 && favorites) || row == favorites) {
+            RECT heading{grid.left, y, grid.right, y + pitch};
+            SetTextColor(dc, colors.muted);
+            DrawTextW(dc, row < favorites ? L"Writing" : L"Font characters", -1, &heading,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            continue;
+        }
+        for (int col = 0; col < columns; ++col) {
+            const auto item = symbolGridItem(row, col, columns);
+            if (!item) break;
+            const auto width = grid.right - grid.left;
+            RECT box{grid.left + MulDiv(width, col, columns), y,
+                grid.left + MulDiv(width, col + 1, columns), y + pitch};
+            InflateRect(&box, -u(2), -u(2));
+            if (symbolPreview_ == item || hovered == item)
+                fill(dc, box, symbolPreview_ == item ? colors.selection : colors.hover);
+            glyph(*item, box, symbolGridFont_, symbolPreview_ == item ? colors.accent : colors.ink);
+        }
+    }
+    RestoreDC(dc, saved);
+
+    if (const auto limit = symbolScrollLimit(layout)) {
+        const auto rail = toolControl(layout, Tool::symbols, ToolPart::gridScroll);
+        fill(dc, rail, colors.line);
+        const auto height = static_cast<int>(rail.bottom - rail.top);
+        const auto thumb = std::min(height, std::max(u(9), MulDiv(height, static_cast<int>(visible), rows)));
+        const auto y = rail.top + MulDiv(height - thumb, symbolTop_, limit);
+        fill(dc, {rail.left, y, rail.right, y + thumb}, colors.muted);
+    }
+}
+
+void Editor::insertIntoToolField(ToolField field, std::wstring_view text, std::optional<POINT> drop) {
+    focusToolInput(field);
+    if (activeToolInput_ != field) return;
+    const auto input = toolInputs_[static_cast<std::size_t>(field)];
+    if (drop) {
+        MapWindowPoints(workspace_, input, &*drop, 1);
+        const auto at = LOWORD(SendMessageW(input, EM_CHARFROMPOS, 0, MAKELPARAM(drop->x, drop->y)));
+        SendMessageW(input, EM_SETSEL, at, at);
+    }
+    const std::wstring value(text);
+    SendMessageW(input, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(value.c_str()));
 }
 
 void Editor::insertSymbol(std::size_t item) {
-    if (item >= symbolMatches_.size() || busy() || !resolvePlacement()) return;
-    const auto text = glyphText(symbols_[symbolMatches_[item]].code);
+    if (item >= symbols_.size() || busy() || !resolvePlacement()) return;
+    const auto text = glyphText(symbols_[item].code);
+    const auto layout = toolbarLayout();
+    for (const auto field : {ToolField::query, ToolField::replacement}) {
+        const auto n = static_cast<std::size_t>(field);
+        if (symbolInsertionTarget_ && symbolInsertionTarget_ == toolInputs_[n] && !IsRectEmpty(&layout.fields[n])) {
+            insertIntoToolField(field, text);
+            return;
+        }
+    }
     releaseToolInput(true);
     SetFocus(edit_);
     captureSelection();
     replaceSelected(text);
     refreshToolbar();
+}
+
+void Editor::dragSymbol(std::size_t item) {
+    if (item < symbols_.size()) dragUnicodeText(glyphText(symbols_[item].code));
+}
+
+bool Editor::toolbarContextMenu(POINT point) {
+    const auto hit = toolHit(point);
+    if (hit.part == ToolPart::none) return false;
+    auto chosen = symbols_.size();
+    if (hit.part == ToolPart::symbolPreview && symbolPreview_) chosen = *symbolPreview_;
+    if (hit.part == ToolPart::grid) {
+        if (const auto item = symbolAt(toolbarLayout(), point)) chosen = *item;
+    }
+    if (chosen >= symbols_.size() || popup_ != Popup::none) return true;
+    const auto text = glyphText(symbols_[chosen].code);
+    const auto brush = CreateSolidBrush(palette().chrome);
+    const auto menu = createMenu(brush);
+    constexpr UINT copyCharacter = 1;
+    addMenuItem(menu, copyCharacter, L"Copy character");
+    ClientToScreen(workspace_, &point);
+    popup_ = Popup::symbol;
+    const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window_, nullptr);
+    popup_ = Popup::none;
+    DestroyMenu(menu);
+    DeleteObject(brush);
+    if (choice == copyCharacter) writeGridClipboard({text, {}});
+    return true;
 }
 } // namespace slate

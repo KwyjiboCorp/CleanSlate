@@ -88,6 +88,9 @@ static_assert(toolNames.size() == toolCount && toolKeys.size() == toolCount);
 enum class ToolbarPosition { followWrapping, workspaceEdge };
 struct ToolbarSettings {
     ToolbarPosition position{ToolbarPosition::followWrapping};
+    int offset{};
+    bool outlined{};
+    bool headers{};
     std::array<Tool, toolCount> order = [] {
         std::array<Tool, toolCount> result{};
         for (std::size_t n = 0; n < result.size(); ++n) result[n] = static_cast<Tool>(n);

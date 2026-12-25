@@ -7,8 +7,8 @@ IDR_UNICODE_NAMES RCDATA "UnicodeNames.bin"
 IDR_UNICODE_LICENSE RCDATA "Unicode-LICENSE.txt"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,8,0
-PRODUCTVERSION 0,6,8,0
+FILEVERSION 0,6,9,0
+PRODUCTVERSION 0,6,9,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -18,11 +18,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.8"
+            VALUE "FileVersion", "0.6.9"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.8"
+            VALUE "ProductVersion", "0.6.9"
         END
     END
     BLOCK "VarFileInfo"
@@ -136,8 +136,10 @@ BEGIN
     AUTOCHECKBOX "Display hidden sections as a block", IDC_HIDDEN_BLOCK, 193, 269, 171, 12
     LTEXT "Toolbar position", IDC_TOOLBAR_LABEL, 16, 20, 91, 13
     COMBOBOX IDC_TOOLBAR_POSITION, 113, 17, 179, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-    LISTBOX IDC_TOOLBAR_LIST, 16, 45, 362, 167, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
-    LTEXT "Drag the handles to reorder. Click a check box to show or hide its tool.", IDC_TOOLBAR_NOTE, 16, 220, 362, 17
+    LISTBOX IDC_TOOLBAR_LIST, 16, 45, 362, 132, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Drag the handles to reorder. Click a check box to show or hide its tool.", IDC_TOOLBAR_NOTE, 16, 185, 362, 17
+    AUTOCHECKBOX "Show panel outlines", IDC_TOOLBAR_OUTLINES, 16, 209, 146, 12
+    AUTOCHECKBOX "Show panel headers", IDC_TOOLBAR_HEADERS, 188, 209, 146, 12
     GROUPBOX "Tool shortcuts", IDC_TOOLBAR_SHORTCUTS, 16, 246, 362, 74
     DEFPUSHBUTTON "Save", IDOK, 278, 352, 51, 14
     PUSHBUTTON "Cancel", IDCANCEL, 335, 352, 51, 14
