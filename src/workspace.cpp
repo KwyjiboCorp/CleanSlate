@@ -72,6 +72,8 @@ void Editor::updateFonts() {
 void Editor::layoutWorkspace() {
     RECT rect{};
     GetClientRect(workspace_, &rect);
+    const bool resizing = workspaceWidth_ != rect.right || workspaceHeight_ != rect.bottom;
+    const auto anchor = resizing ? visibleCaretY() : std::nullopt;
     if (workspaceWidth_ != rect.right) zoomWrapColumns_.reset();
     workspaceWidth_ = rect.right;
     workspaceHeight_ = rect.bottom;
@@ -83,6 +85,7 @@ void Editor::layoutWorkspace() {
     layoutViewport();
     if (edit_ && (folded_.size() != previousFoldCount || (!folded_.empty() && plain_.columns != previousColumns)))
         synchronize(false);
+    anchorCaretY(anchor);
     positionComposition();
     repaintGutter();
 }
@@ -129,7 +132,8 @@ void Editor::configureEdit() {
 }
 
 int Editor::marginOffset() const {
-    return std::max(scale(sectionGutterWidth), MulDiv(canvasWidth_, settings_.margin, 1000));
+    const auto margin = !maximized_ && settings_.minimumWindowedMargin ? windowedMargin_.value_or(0) : settings_.margin;
+    return std::max(scale(sectionGutterWidth), MulDiv(canvasWidth_, margin, 1000));
 }
 
 int Editor::plainTop() const { return canvasTop() + scale(textPadding); }
@@ -378,10 +382,7 @@ void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, s
     if (changed || document_.selection() != Range{careted, careted}) clearSectionCycle();
     if (changed) {
         expandForEdit(span);
-        std::erase_if(folded_, [&](SectionKey key) { return span.start < key.start && key.start < span.end; });
-        for (auto& key : folded_) {
-            if (key.start > span.start && key.start >= span.end) key.start = key.start - span.length() + inserted.size();
-        }
+        shiftFolds(span, inserted.size());
     }
     std::optional<Range> oldLines;
     if (changed && printRevision_ == document_.revision() && document_.pageBreaks().empty() &&
@@ -741,7 +742,8 @@ bool Editor::selectParagraphOnThirdClick(POINT point) {
 }
 
 LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
-    if (busy() && (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_RBUTTONUP)) return 0;
+    if (busy() && (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK ||
+        message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK || message == WM_RBUTTONUP)) return 0;
     switch (message) {
     case WM_PAINT: renderWorkspace(); return 0;
     case WM_ERASEBKGND: return 1;
@@ -753,6 +755,10 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             notification->hwndFrom == edit_ && notification->code == EN_SELCHANGE) captureSelection();
         return 0;
     case WM_LBUTTONDOWN: {
+        if (autoscroll_) {
+            endAutoscroll();
+            return 0;
+        }
         finishHandleClick(true);
         cancelPlacementClipboard();
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -778,8 +784,13 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         if (scrollPress(point)) return 0;
-        if (const auto handle = handleAt(point)) {
+        const auto handle = handleAt(point);
+        const auto fold = foldBlockAt(point);
+        if (handle && (!fold || PtInRect(&handle->icon, point))) {
             beginDrag(*handle, point, wParam);
+        } else if (fold) {
+            const auto paragraph = groupAt(document_.structure().paragraphs, fold->start);
+            beginDrag({paragraph, pageUnder(point).value_or(0), false, {}}, point, wParam);
         } else {
             selectionGesture_ = historyView();
             if ((GetKeyState(VK_MENU) & 0x8000) || !selectParagraphOnThirdClick(point)) {
@@ -795,12 +806,21 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placementPress(point)) return 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        if (const auto handle = handleAt(point)) {
+        const auto handle = handleAt(point);
+        const auto fold = foldBlockAt(point);
+        if (fold && (!handle || !PtInRect(&handle->icon, point))) return 0;
+        if (handle) {
             finishHandleClick(false);
             if (drag_) finishDrag(false);
             const bool selecting = alt || (wParam & (MK_CONTROL | MK_SHIFT)) ||
                 (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000);
-            if (!selecting) toggleFoldAt(handleKey(*handle));
+            if (!selecting) {
+                if (handle->higher) toggleFoldAt(handleKey(*handle));
+                else if (settings_.workflow.selectParentOnDoubleClick) {
+                    if (const auto parent = parentSection(handle->paragraph))
+                        selectHandle(*parent, false);
+                }
+            }
         } else {
             selectionGesture_ = historyView();
             if (alt) { clickPage(point, wParam); return 0; }
@@ -827,13 +847,38 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     }
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK: {
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (autoscroll_) endAutoscroll();
+        else if (!drag_ && !placement_ && !textDrag_ && !mouseSelection_ && !rectangleGrab_ &&
+                 !marginGrab_ && !wrapGrab_ && !scrollGrab_) {
+            if (const auto handle = handleAt(point)) {
+                finishHandleClick(false);
+                toggleFoldAt(handleKey(*handle));
+            } else if (const auto fold = foldBlockAt(point)) toggleFoldAt(*fold);
+            else beginAutoscroll(point);
+        } else if (drag_ && drag_->moved && !drag_->settling) beginAutoscroll(point);
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        return 0;
     case WM_MOUSEMOVE: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (placement_ && placement_->grab) placementDrag(point);
         else if (wrapGrab_) moveWrapGrip(point);
         else if (marginGrab_) {
-            settings_.margin = std::clamp(MulDiv(point.x - marginAnchor_, 1000, std::max(1, canvasWidth_)), 0, 333);
+            const auto anchor = visibleCaretY();
+            const auto oldFoldCount = folded_.size();
+            const auto oldColumns = plain_.columns;
+            const auto margin = std::clamp(MulDiv(point.x - marginAnchor_, 1000, std::max(1, canvasWidth_)), 0, 333);
+            if (!maximized_ && settings_.minimumWindowedMargin) windowedMargin_ = margin;
+            else settings_.margin = margin;
             layoutViewport();
+            if (oldFoldCount && (oldFoldCount != folded_.size() || oldColumns != plain_.columns))
+                synchronize(false);
+            anchorCaretY(anchor);
+            positionComposition();
             repaintGutter();
         } else if (scrollGrab_) scrollDrag(point);
         else if (drag_) dragTo(point);
@@ -881,6 +926,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_RBUTTONDOWN:
+        endAutoscroll();
         if (drag_) finishDrag(false);
         if (textDrag_) finishTextDrag({}, false);
         return 0;
@@ -901,6 +947,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
+        endAutoscroll();
         if (placement_) {
             placement_->grab.reset();
             placement_->outsidePress = false;
@@ -934,6 +981,10 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 SetCursor(LoadCursorW(nullptr, placementContains(point) ? IDC_SIZEALL : IDC_ARROW));
                 return TRUE;
             }
+            if ((drag_ && drag_->moved) || autoscroll_) {
+                SetCursor(drag_ ? grabbingCursor_ : LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
             const auto wrap = wrapGrip();
             if (marginGrab_ || (!settings_.paged && !drag_ && PtInRect(&grip, point))) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
@@ -948,7 +999,11 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 const auto body = settings_.paged ? pageBody(*page) : plainBody();
                 textArea = PtInRect(&body, point);
             }
-            SetCursor(LoadCursorW(nullptr, drag_ || handleAt(point) || foldMarkerAt(point) ? IDC_HAND : textArea ? IDC_IBEAM : IDC_ARROW));
+            const auto handle = handleAt(point);
+            if (drag_ || (handle && PtInRect(&handle->icon, point)) || foldMarkerAt(point))
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            else if (foldBlockAt(point)) SetCursor(grabbingCursor_);
+            else SetCursor(LoadCursorW(nullptr, handle ? IDC_HAND : textArea ? IDC_IBEAM : IDC_ARROW));
             return TRUE;
         }
         break;
@@ -969,6 +1024,21 @@ SectionKey Editor::handleKey(const Handle& handle) const {
     return document_.structure().sectionHandle(handle.paragraph).value_or(SectionKey{start, 1});
 }
 
+std::optional<SectionKey> Editor::parentSection(std::size_t paragraph) const {
+    const auto& tree = document_.structure();
+    const auto body = tree.paragraphs[paragraph];
+    if (const auto fold = outerFoldAt(body.start); fold && fold->level > 1) return fold;
+    std::size_t level = 2;
+    for (auto index = paragraph + 1; index > 0;) {
+        --index;
+        const SectionKey key{tree.paragraphs[index].start, level};
+        if (const auto group = tree.sectionAt(key); group && *group != tree.content &&
+            group->start <= body.start && group->end >= body.end && *group != body) return key;
+        level = std::max(level, tree.handleLevel(index) + 1);
+    }
+    return {};
+}
+
 void Editor::clearSectionCycle() {
     if (sectionCycle_) {
         sectionCycle_.reset();
@@ -986,7 +1056,7 @@ void Editor::finishHandleClick(bool select) {
 void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bool alt) {
     const auto& structure = document_.structure();
     const auto scope = [&](SectionKey selected, bool includingBlanks) {
-        auto body = structure.sectionAt(selected);
+        auto body = sectionRange(selected);
         if (body && includingBlanks) {
             const auto first = groupAt(structure.paragraphs, body->start);
             body->start = first ? structure.paragraphs[first - 1].end : 0;
@@ -998,7 +1068,7 @@ void Editor::selectHandle(SectionKey key, bool higher, bool ctrl, bool shift, bo
     auto before = historyView();
     auto ranges = selectionRanges();
     const auto previousAnchor = handleAnchor_;
-    const bool repeat = previousAnchor == key && !ctrl && !shift && !handleSequence_.empty();
+    const bool repeat = !higher && key.level == 1 && !foldedKey(*section) && previousAnchor == key && !ctrl && !shift && !handleSequence_.empty();
     if (shift && previousAnchor) {
         const auto anchor = scope(*previousAnchor, handleAnchorHigher_).value_or(*section);
         ranges = {{std::min(anchor.start, section->start), std::max(anchor.end, section->end)}};
@@ -1125,13 +1195,12 @@ RECT Editor::handleHighlight(Range section, std::size_t index, bool higher) cons
 }
 
 std::optional<Editor::Handle> Editor::handleAt(POINT point, const std::vector<Handle>& handles) const {
-    const auto& structure = document_.structure();
     for (const auto& handle : handles) {
         if (PtInRect(&handle.icon, point)) return handle;
     }
     if (plainLine_ >= scale(15)) return std::nullopt;
     for (auto i = handles.rbegin(); i != handles.rend(); ++i) {
-        const auto area = handleHighlight(*structure.sectionAt(handleKey(*i)), i->page, i->higher);
+        const auto area = handleHighlight(*sectionRange(handleKey(*i)), i->page, i->higher);
         if (PtInRect(&area, point)) return *i;
     }
     return std::nullopt;
@@ -1324,20 +1393,24 @@ void Editor::drawPlainPageBreaks(HDC dc) {
     RestoreDC(dc, saved);
 }
 
-void Editor::drawFoldBlocks(HDC dc, const RECT& body, const Page* page) {
-    if (!settings_.workflow.hiddenBlock || projection_.folds.empty() || placement_ || (drag_ && drag_->moved)) return;
+COLORREF Editor::foldBlockColor() const {
+    const auto base = settings_.paged ? palette().paper : palette().canvas;
+    const auto hover = palette().hover;
+    return RGB((2 * GetRValue(base) + GetRValue(hover)) / 3,
+        (2 * GetGValue(base) + GetGValue(hover)) / 3, (2 * GetBValue(base) + GetBValue(hover)) / 3);
+}
+
+std::optional<SectionKey> Editor::drawFoldBlocks(HDC dc, const RECT& body, const Page* page,
+                                                 std::optional<POINT> hit) const {
+    if (!settings_.workflow.hiddenBlock || projection_.folds.empty() || placement_ || (drag_ && drag_->moved)) return {};
     const auto visible = page ? page->source() : Range{projection_.text.size(), projection_.text.size()};
     const auto count = page ? page->rows.size() : plain_.rows.size();
-    if (!count) return;
+    if (!count) return {};
     const auto firstVisible = lineAtY(canvasTop(), body.top, count);
     const auto displayStart = page ? page->rows[firstVisible].source.start : plain_.rows[firstVisible].start;
     const auto source = projection_.toSource(displayStart);
     const auto first = std::lower_bound(projection_.folds.begin(), projection_.folds.end(), source,
         [](const Projection::Fold& fold, Offset offset) { return fold.sectionEnd <= offset; });
-    const auto base = page ? palette().paper : palette().canvas;
-    const auto hover = palette().hover;
-    const auto tint = RGB((2 * GetRValue(base) + GetRValue(hover)) / 3,
-        (2 * GetGValue(base) + GetGValue(hover)) / 3, (2 * GetBValue(base) + GetBValue(hover)) / 3);
     const auto pageNumber = page ? static_cast<std::size_t>(page - pages().data()) : 0;
     const auto topMargin = page ? body.top : canvasTop();
     const auto bottomMargin = page ? body.bottom : static_cast<LONG>(canvasHeight_);
@@ -1357,8 +1430,17 @@ void Editor::drawFoldBlocks(HDC dc, const RECT& body, const Page* page) {
         const RECT block{std::max<LONG>(0, left), std::max<LONG>({y, topMargin, canvasTop()}),
             std::min<LONG>(right, canvasWidth_), std::min<LONG>({body.top + pageUnit(static_cast<int>(tail + 1) * paperLine),
                 bottomMargin, canvasHeight_})};
-        if (!IsRectEmpty(&block)) fill(dc, block, tint);
+        if (hit && PtInRect(&block, *hit)) return foldedKey(*i);
+        if (dc && !IsRectEmpty(&block)) fill(dc, block, foldBlockColor());
     }
+    return {};
+}
+
+std::optional<SectionKey> Editor::foldBlockAt(POINT point) const {
+    if (!settings_.workflow.hiddenBlock || projection_.folds.empty() || drag_ || placement_) return {};
+    if (!settings_.paged) return drawFoldBlocks(nullptr, plainBody(), nullptr, point);
+    const auto sheet = pageUnder(point);
+    return sheet ? drawFoldBlocks(nullptr, pageBody(*sheet), &pages()[*sheet], point) : std::nullopt;
 }
 
 void Editor::drawHandles(HDC dc) {
@@ -1370,7 +1452,7 @@ void Editor::drawHandles(HDC dc) {
     const auto hovered = handleAt(pointer, handles);
     const auto& colors = palette();
     if (hovered) {
-        const auto section = *document_.structure().sectionAt(handleKey(*hovered));
+        const auto section = *sectionRange(handleKey(*hovered));
         if (settings_.paged) {
             for (auto i = firstVisiblePage(spread_); i < pages().size() && pageRect(i).top < canvasHeight_; ++i) {
                 const auto area = handleHighlight(section, i, hovered->higher);
@@ -1427,7 +1509,10 @@ void Editor::renderWorkspace() {
             if (sheet.right > 0 && sheet.left < canvasWidth_ && sheet.bottom > 0) drawPage(dc, i, sheets[i]);
         }
         RestoreDC(dc, clip);
+        drawDragBlocks(dc);
     } else {
+        if (drag_ && drag_->moved) drawDragBlocks(dc);
+        else drawFoldBlocks(dc, plainBody(), nullptr);
         const auto grip = marginGrip();
         const auto x = (grip.left + grip.right) / 2;
         stroke(dc, marginGrab_ ? color.accent : color.line, x, canvasTop(), x, canvasHeight_);
@@ -1438,7 +1523,6 @@ void Editor::renderWorkspace() {
         }
         if (!drag_ || !drag_->moved) {
             const auto body = plainBody();
-            drawFoldBlocks(dc, body, nullptr);
             if (!placement_) drawPlainPageBreaks(dc);
             drawRows(dc, body, visiblePlain().rows.size(), nullptr);
         }
@@ -1476,6 +1560,7 @@ void Editor::renderWorkspace() {
     drawTextDrop(dc);
     drawPlacement(dc);
     drawDrag(dc, true);
+    drawAutoscroll(dc);
 }
 
 } // namespace slate

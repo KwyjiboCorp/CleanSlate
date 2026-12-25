@@ -281,22 +281,7 @@ void writeAnalysisRules(std::wostream& line, const StructureAnalysis& rules) {
 } // namespace
 
 Settings::Settings() {
-    StructureAnalysis blanks, headings, prose, screenplay;
-    blanks.enabled = {true, false, false, false, false, false, false};
-    blanks.multipliers = {10, 10, 10, 10, 10, 10, 3};
-    blanks.shortWords = 8;
-    blanks.blankCapEnabled.fill(false);
-    headings.enabled = {true, false, true, true, true, true, false};
-    headings.multipliers = {10, 10, 20, 10, 10, 10, 3};
-    headings.shortWords = 8;
-    headings.blankCapEnabled.fill(false);
-    prose.enabled = {true, true, false, false, true, false, true};
-    prose.multipliers[1] = -5;
-    prose.firstBonus = 2;
-    screenplay.multipliers = {10, -15, 20, 3, 10, 5, 3};
-    screenplay.firstBonus = 2;
-    analysisPresets = {{L"Balanced", {}}, {L"Blank lines", blanks}, {L"Headings", headings},
-        {L"Prose", prose}, {L"Screenplay", screenplay}};
+    analysisPresets = {{L"Balanced", {}}};
     for (std::size_t i = 0; i < commands.size(); ++i) keys[i] = commands[i].shortcut;
 }
 
@@ -309,7 +294,7 @@ Settings Settings::load(const std::filesystem::path& path) {
     if (!input) return settings;
     const std::string bytes(std::istreambuf_iterator<char>{input}, {});
     std::wistringstream lines(fromUtf8(bytes));
-    bool section = false, importNewPresets = false;
+    bool section = false, currentPresetList = false;
     for (std::wstring line; std::getline(lines, line);) {
         line = trim(line);
         if (!line.empty() && line.front() == L'[') {
@@ -349,6 +334,9 @@ Settings Settings::load(const std::filesystem::path& path) {
         else if (name == L"DefaultCleanMode") settings.defaultClean = value == L"On";
         else if (name == L"CombinePartialParagraphs") settings.workflow.combinePartial = value != L"Off";
         else if (name == L"SmartInlineMerger") settings.workflow.smartMerge = value != L"Off";
+        else if (name == L"MergeHyphenatedBreaks") settings.workflow.mergeHyphenatedBreaks = value != L"Off";
+        else if (name == L"SelectParentOnDoubleClick") settings.workflow.selectParentOnDoubleClick = value != L"Off";
+        else if (name == L"MinimumWindowedMargin") settings.minimumWindowedMargin = value != L"Off";
         else if (name == L"HiddenSectionBlock") settings.workflow.hiddenBlock = value != L"Off";
         else if (name == L"HiddenSectionInfo") settings.workflow.hiddenInfo = value == L"On";
         else if (name == L"EditedParagraphs") settings.workflow.changedParagraphs = value == L"On";
@@ -361,25 +349,24 @@ Settings Settings::load(const std::filesystem::path& path) {
             if (!value.empty() && value.front() == L'"') data >> std::quoted(settings.analysisPreset);
             else {
                 const auto legacy = std::wcstol(value.c_str(), nullptr, 10);
-                settings.analysisPreset = legacy >= 0 && legacy < 3 ?
-                    Settings{}.analysisPresets[legacy].name : L"";
+                settings.analysisPreset = legacy == 0 ? L"Balanced" : L"";
             }
         }
         else if (name == L"StructureAnalysis") {
             std::wistringstream data(value);
             if (const auto rules = readAnalysisRules(data)) settings.analysis = *rules;
         }
-        else if (name == L"AnalysisPresetList" && (value == L"Saved" || value == L"2")) {
-            importNewPresets = value == L"Saved";
-            settings.analysisPresets.clear();
-        }
+        else if (name == L"AnalysisPresetList") currentPresetList = value == L"3";
         else if (name == L"AnalysisPresetEntry") {
             std::wistringstream data(value);
             std::wstring presetName;
             if (data >> std::quoted(presetName); !presetName.empty()) {
                 const auto duplicate = std::find_if(settings.analysisPresets.begin(), settings.analysisPresets.end(),
                     [&](const AnalysisPreset& preset) { return preset.name == presetName; });
-                if (const auto rules = readAnalysisRules(data); rules && duplicate == settings.analysisPresets.end())
+                constexpr std::wstring_view retired[]{L"Blank lines", L"Headings", L"Prose", L"Screenplay"};
+                const auto builtIn = std::find(std::begin(retired), std::end(retired), presetName);
+                if (const auto rules = readAnalysisRules(data); rules && duplicate == settings.analysisPresets.end() &&
+                    (currentPresetList || builtIn == std::end(retired)))
                     settings.analysisPresets.push_back({std::move(presetName), *rules});
             }
         }
@@ -422,22 +409,10 @@ Settings Settings::load(const std::filesystem::path& path) {
             }
         }
     }
-    if (importNewPresets) {
-        const Settings defaults;
-        StructureAnalysis oldBalanced;
-        oldBalanced.multipliers = {10, 10, 10, 10, 10, 10, 3};
-        oldBalanced.shortWords = 8;
-        oldBalanced.enabled.back() = false;
-        oldBalanced.blankCapEnabled.fill(false);
-        for (auto& preset : settings.analysisPresets)
-            if (preset.name == L"Balanced" && preset.rules == oldBalanced) preset.rules = defaults.analysis;
-        for (const auto& preset : std::span(defaults.analysisPresets).last(2)) {
-            const auto exists = std::any_of(settings.analysisPresets.begin(), settings.analysisPresets.end(), [&](const auto& current) {
-                return CompareStringOrdinal(current.name.c_str(), -1, preset.name.c_str(), -1, TRUE) == CSTR_EQUAL;
-            });
-            if (!exists) settings.analysisPresets.push_back(preset);
-        }
-    }
+    StructureAnalysis formerBalanced;
+    formerBalanced.blankCaps.fill(30);
+    if (settings.analysisPreset == L"Balanced" && settings.analysis == formerBalanced)
+        settings.analysis = {};
     return settings;
 }
 
@@ -467,6 +442,7 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (!cleanOnMaximize) changes += L"CleanOnMaximize=Off\r\n";
     if (defaultClean) changes += L"DefaultCleanMode=On\r\n";
     if (zoom != 100) changes += L"Zoom=" + std::to_wstring(zoom) + L"\r\n";
+    if (!minimumWindowedMargin) changes += L"MinimumWindowedMargin=Off\r\n";
     if (margin) changes += L"Margin=" + std::to_wstring(margin) + L"\r\n";
     if (pagePadding != 12) changes += L"PagePadding=" + std::to_wstring(pagePadding) + L"\r\n";
     if (fadeRadius != defaultFadeRadius) changes += L"InterfaceFadeRadius=" + std::to_wstring(fadeRadius) + L"\r\n";
@@ -482,6 +458,8 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (hierarchyScore == CountVisibility::hidden) changes += L"HierarchyScore=Off\r\n";
     else if (hierarchyScore == CountVisibility::always) changes += L"HierarchyScore=Always\r\n";
     if (!workflow.combinePartial) changes += L"CombinePartialParagraphs=Off\r\n";
+    if (!workflow.mergeHyphenatedBreaks) changes += L"MergeHyphenatedBreaks=Off\r\n";
+    if (!workflow.selectParentOnDoubleClick) changes += L"SelectParentOnDoubleClick=Off\r\n";
     if (!workflow.smartMerge) changes += L"SmartInlineMerger=Off\r\n";
     if (!workflow.hiddenBlock) changes += L"HiddenSectionBlock=Off\r\n";
     if (workflow.hiddenInfo) changes += L"HiddenSectionInfo=On\r\n";
@@ -498,8 +476,8 @@ bool Settings::save(const std::filesystem::path& path) const {
         analysisLines << L"\r\n";
     }
     if (analysisPresets != defaults.analysisPresets) {
-        analysisLines << L"AnalysisPresetList=2\r\n";
-        for (const auto& preset : analysisPresets) {
+        analysisLines << L"AnalysisPresetList=3\r\n";
+        for (const auto& preset : std::span(analysisPresets).subspan(1)) {
             analysisLines << L"AnalysisPresetEntry=" << std::quoted(preset.name) << L' ';
             writeAnalysisRules(analysisLines, preset.rules);
             analysisLines << L"\r\n";

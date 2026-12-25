@@ -68,6 +68,8 @@ struct WorkflowSettings {
     bool changedParagraphs{};
     int dragCollapsePercent{60};
     bool hiddenBlock{true};
+    bool selectParentOnDoubleClick{true};
+    bool mergeHyphenatedBreaks{true};
 };
 
 struct AnalysisPreset {
@@ -99,6 +101,7 @@ struct Settings {
     bool defaultClean{};
     int zoom{100};
     int margin{};
+    bool minimumWindowedMargin{true};
     int pagePadding{12};
     int fadeRadius{defaultFadeRadius};
     int chromeDelayMs{600};

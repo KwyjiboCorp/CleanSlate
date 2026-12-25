@@ -474,7 +474,8 @@ bool Editor::writeSelectionClipboard(std::span<const Range> ranges, bool include
     auto copied = copySelection(ranges, includeRectangles);
     if (includeRectangles && ((!rectangleAnchor_ && ranges.size() > 1) ||
         !rectangleBase_.empty() || !retainedRectangles_.empty()))
-        copied.text = document_.fragmentText(workflowFragments(), settings_.workflow.combinePartial, settings_.workflow.smartMerge);
+        copied.text = document_.fragmentText(workflowFragments(), settings_.workflow.combinePartial,
+            settings_.workflow.smartMerge, settings_.workflow.mergeHyphenatedBreaks);
     return writeGridClipboard(copied);
 }
 
@@ -501,14 +502,7 @@ void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds, std::optional<His
         const auto change = difference(document_.text(), snapshot.text,
             {document_.text().size(), document_.text().size()}, snapshot.text.size());
         expandForEdit(change.replaced);
-        const auto end = change.replaced.end;
-        std::erase_if(folded_, [&](SectionKey key) {
-            const auto section = document_.structure().sectionAt(key);
-            return section && section->start < end && section->end > change.replaced.start;
-        });
-        for (auto& key : folded_) {
-            if (key.start >= end) key.start = key.start - change.replaced.length() + change.inserted.size();
-        }
+        shiftFolds(change.replaced, change.inserted.size());
     }
     document_.apply(std::move(snapshot));
     synchronize();
@@ -614,7 +608,7 @@ void Editor::transformText(Action action, std::optional<Range> section) {
                 if (selection == selected.end() || selection->start >= range.end) continue;
             }
             const auto line = segment(original, range);
-            auto flattened = inlinePaste(line);
+            auto flattened = inlinePaste(line, settings_.workflow.smartMerge && settings_.workflow.mergeHyphenatedBreaks);
             if (paragraphs) {
                 if (flattened.empty()) continue;
                 const auto indent = structure.paragraphIndent(range.start);

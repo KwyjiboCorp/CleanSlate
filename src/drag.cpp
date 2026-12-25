@@ -53,9 +53,7 @@ std::vector<Range> Editor::dragSections(const MovePreview* move) const {
         if (!section.length()) return;
         sections.push_back(section);
     };
-    for (const auto key : folded_) {
-        if (const auto section = document_.structure().sectionAt(key)) add(*section);
-    }
+    for (const auto& fold : folded_) add(fold.range());
     if (drag_->compact) for (const auto group : drag_->groups) add(group);
     if (drag_->autoCompact && !drag_->compact) {
         if (move) sections.push_back(move->selectionRanges.front());
@@ -80,7 +78,7 @@ void Editor::beginDrag(const Handle& handle, POINT point, WPARAM buttons) {
     session.originalBackward = selectionBackward_;
     session.originalRanges = selectedRanges_;
     const auto& structure = document_.structure();
-    const auto scope = structure.sectionAt(key).value_or(structure.paragraphs[handle.paragraph]);
+    const auto scope = sectionRange(key).value_or(structure.paragraphs[handle.paragraph]);
     const auto selected = selectionRanges();
     const bool amongSelection = std::any_of(selected.begin(), selected.end(), [&](Range part) {
         return (part.start <= scope.start && scope.end <= part.end) ||
@@ -88,7 +86,7 @@ void Editor::beginDrag(const Handle& handle, POINT point, WPARAM buttons) {
     });
     session.pieces = amongSelection ? workflowFragments() : document_.fragments(std::vector{scope});
     if (session.pieces.empty()) session.pieces = document_.fragments(std::vector{scope});
-    if (movesSection && key.level > 1) {
+    if (movesSection && key.level > 1 && (amongSelection || !foldedKey(scope))) {
         const auto count = structure.paragraphs.size();
         std::vector<bool> included(count);
         for (const auto& piece : session.pieces) {
@@ -164,33 +162,9 @@ void Editor::rebuildDrag(bool compact) {
     }
     const auto rows = canvasRows(document_.text(), drag.view, drag.pages, drag.spread);
     drag.rowCount = rows.size();
-    drag.blockedDropBands.clear();
-    for (const auto& fold : drag.view.folds) {
-        if (!fold.marker.length()) continue;
-        const auto first = drag.view.toDisplay(fold.section);
-        const auto last = std::max(fold.secondRow.end, fold.lastRow.end) - 1;
-        if (!settings_.paged) {
-            const auto top = rowPoint(rows, first).y + plainLine_ / 2;
-            const auto bottom = rowPoint(rows, last).y + plainLine_ / 2;
-            if (top < bottom)
-                drag.blockedDropBands.push_back({std::numeric_limits<LONG>::min(), top, std::numeric_limits<LONG>::max(), bottom});
-            continue;
-        }
-        const auto firstPage = pageIndexAt(drag.pages, first);
-        const auto lastPage = pageIndexAt(drag.pages, last);
-        for (auto page = firstPage; page <= lastPage; ++page) {
-            const auto& sheet = drag.pages[page];
-            const auto bounds = drag.spread.sheets[page];
-            const auto body = paperBody(bounds);
-            const auto from = page == firstPage ? sheet.rowAt(first) : 0;
-            const auto through = page == lastPage ? sheet.rowAt(last) : sheet.rows.size() - 1;
-            const auto top = body.top + pageUnit(static_cast<int>(from) * paperLine) +
-                (page == firstPage ? plainLine_ / 2 : 0);
-            const auto bottom = body.top + pageUnit(static_cast<int>(through + 1) * paperLine) -
-                (page == lastPage ? plainLine_ / 2 : 0);
-            if (top < bottom) drag.blockedDropBands.push_back({bounds.left, top, bounds.right, bottom});
-        }
-    }
+    drag.foldBlocks = dragBlockBounds(drag.view, rows, drag.pages, drag.spread);
+    const auto destinationOffset = drag.destination < drag.dropOffsets.size() ?
+        std::optional{drag.dropOffsets[drag.destination]} : std::nullopt;
     drag.targets.clear();
     drag.dropOffsets.clear();
     const auto& structure = document_.structure();
@@ -217,12 +191,26 @@ void Editor::rebuildDrag(bool compact) {
     add(structure.content.end, true);
     if (!movesSection && document_.paragraphStepTarget(0, structure.paragraphs.size() - 1, 1))
         add(document_.text().size(), false);
+    if (destinationOffset && !drag.dropOffsets.empty()) {
+        auto slot = std::lower_bound(drag.dropOffsets.begin(), drag.dropOffsets.end(), *destinationOffset);
+        if (slot == drag.dropOffsets.end() || (slot != drag.dropOffsets.begin() &&
+            *destinationOffset - *std::prev(slot) < *slot - *destinationOffset)) --slot;
+        drag.destination = static_cast<std::size_t>(slot - drag.dropOffsets.begin());
+    }
+    drag.pendingDestination = drag.destination;
     drag.rows.clear();
     const auto displayedPiece = [&](const ParagraphFragment& part) {
         return Range{drag.view.toDisplay(part.source.start), drag.view.toDisplay(part.source.end)};
     };
     std::vector<Range> displayed;
-    for (const auto& part : drag.pieces) displayed.push_back(displayedPiece(part));
+    for (const auto& part : drag.pieces) {
+        const auto shown = displayedPiece(part);
+        if (!displayed.empty() && displayed.back().end < shown.start) {
+            const auto gap = segment(drag.view.text, {displayed.back().end, shown.start});
+            if (std::all_of(gap.begin(), gap.end(), trivialCharacter)) displayed.back().end = shown.start;
+        }
+        displayed.push_back(shown);
+    }
     displayed = mergeRanges(std::move(displayed));
     if (displayed.empty()) {
         const auto source = drag.view.toDisplay(drag.section.start);
@@ -239,13 +227,13 @@ void Editor::rebuildDrag(bool compact) {
     drag.rows.reserve(rows.size());
     for (auto item = rows.begin(); item != rows.end(); ++item) {
         const auto& row = *item;
-        if (!row.text.length()) continue;
         const auto marker = std::lower_bound(drag.view.folds.begin(), drag.view.folds.end(), row.text.start,
             [](const Projection::Fold& fold, Offset position) { return fold.display.end <= position; });
         const bool dim = marker != drag.view.folds.end() && marker->marker.start <= row.text.start;
         const auto selected = std::lower_bound(displayed.begin(), displayed.end(), row.text.start,
             [](Range range, Offset offset) { return range.end <= offset; });
-        for (auto span = selected; span != displayed.end() && span->start < row.text.end; ++span) {
+        for (auto span = selected; span != displayed.end() && (span->start < row.text.end ||
+            (!row.text.length() && span->start == row.text.start)); ++span) {
             const auto part = Range{std::max(row.text.start, span->start), std::min(row.text.end, span->end)};
             drag.floatingRows.push_back({drag.placeholderHeight, part, row.hyphen && part.end == row.text.end});
             drag.placeholderHeight += plainLine_;
@@ -266,9 +254,11 @@ void Editor::rebuildDrag(bool compact) {
     retargetDrag(drag.destination);
     if (preserveScroll) {
         // Keep the drop slot at the same screen coordinates when the temporary
-        // folds change document height, even at the ends of the scroll range.
-        viewportScroll_.y += drag.snapTo.y - anchor.y;
-        if (settings_.paged) viewportScroll_.x += drag.snapTo.x - anchor.x;
+        // folds change document height, subject to the scroll range.
+        auto scroll = viewportScroll_;
+        scroll.y += drag.snapTo.y - anchor.y;
+        if (settings_.paged) scroll.x += drag.snapTo.x - anchor.x;
+        scrollTo(scroll);
     }
 }
 
@@ -280,11 +270,13 @@ void Editor::retargetDrag(std::size_t destination) {
     drag.destination = destination;
     drag.preview = destination < drag.dropOffsets.size() ?
         document_.previewSplice(drag.pieces, drag.dropOffsets[destination], drag.higherHandle || drag.section.level > 1,
-            settings_.workflow.combinePartial, settings_.workflow.smartMerge) : std::nullopt;
+            settings_.workflow.combinePartial, settings_.workflow.smartMerge, false, false,
+            settings_.workflow.mergeHyphenatedBreaks) : std::nullopt;
     std::vector<CanvasRow> positions;
     Projection after;
     drag.snapTo = drag.heldOrigin;
     drag.placeholders.clear();
+    drag.targetFoldBlocks.clear();
     drag.settledRows.clear();
     if (drag.preview) {
         const auto text = std::wstring_view(drag.preview->snapshot.text);
@@ -295,6 +287,7 @@ void Editor::retargetDrag(std::size_t destination) {
             drag.targetSpread = arrangePages(drag.targetPages, canvasWidth_);
         }
         positions = canvasRows(text, after, drag.targetPages, drag.targetSpread);
+        drag.targetFoldBlocks = dragBlockBounds(after, positions, drag.targetPages, drag.targetSpread);
         const auto inserted = drag.preview->selectionRanges.front();
         const Range target{after.toDisplay(inserted.start), after.toDisplay(inserted.end)};
         drag.snapTo = rowPoint(positions, after.toDisplay(drag.preview->map(drag.pieces.front().source.start)));
@@ -368,6 +361,7 @@ void Editor::retargetDrag(std::size_t destination) {
     std::stable_sort(drag.paintOrder.begin(), drag.paintOrder.end(),
         [&](std::size_t lhs, std::size_t rhs) { return drag.rows[lhs].target < drag.rows[rhs].target; });
     drag.transition = GetTickCount64();
+    scrollTo(viewportScroll_);
 }
 
 void Editor::dragTo(POINT point) {
@@ -379,33 +373,28 @@ void Editor::dragTo(POINT point) {
     if (!drag.moved) startDragAnimation();
 
     const auto scroll = scrollPosition();
-    const POINT pointer{point.x + scroll.x, point.y + scroll.y};
-    if (drag.targets.empty() || std::any_of(drag.blockedDropBands.begin(), drag.blockedDropBands.end(),
-        [&](const RECT& band) { return PtInRect(&band, pointer); })) {
+    SetCursor(grabbingCursor_);
+    if (drag.targets.empty()) {
         drag.pendingDestination = std::numeric_limits<std::size_t>::max();
-        SetCursor(LoadCursorW(nullptr, IDC_NO));
-        repaintGutter();
         return;
     }
-    SetCursor(LoadCursorW(nullptr, IDC_HAND));
-    const auto key = [&](POINT world) -> std::pair<std::size_t, LONG> {
-        if (!settings_.paged) return {0, world.y};
+    const auto key = [&](POINT world) -> std::int64_t {
+        if (!settings_.paged) return world.y;
         const auto& spread = drag.spread;
         const int stride = pageUnit(paperWidth) + scale(pageGap);
         const auto col = std::clamp((static_cast<int>(world.x) - spread.left) / stride, 0, spread.columns - 1);
         const auto next = std::upper_bound(spread.rowTops.begin(), spread.rowTops.end(), world.y);
         const auto row = next == spread.rowTops.begin() ? 0 : next - spread.rowTops.begin() - 1;
-        return {static_cast<std::size_t>(row) * spread.columns + col, world.y};
+        const auto localY = std::clamp<LONG>(world.y - spread.rowTops[row], 0, pageUnit(paperHeight));
+        return (static_cast<std::int64_t>(row) * spread.columns + col) * (pageUnit(paperHeight) + scale(pageGap)) + localY;
     };
-    const int pitch = plainLine_;
-    const POINT world{point.x + scroll.x, std::clamp<LONG>(point.y, canvasTop(), canvasHeight_) + scroll.y - pitch / 2};
-    const auto found = std::lower_bound(drag.targets.begin(), drag.targets.end(), key(world),
-        [&](POINT position, const auto& offset) { return key(position) < offset; });
+    const POINT world{point.x + scroll.x, std::clamp<LONG>(point.y, canvasTop(), canvasHeight_) + scroll.y - plainLine_ / 2};
+    const auto position = key(world);
+    const auto found = std::lower_bound(drag.targets.begin(), drag.targets.end(), position,
+        [&](POINT target, std::int64_t offset) { return key(target) < offset; });
     auto destination = static_cast<std::size_t>(found - drag.targets.begin());
     if (destination == drag.targets.size()) --destination;
-    else if (destination && key(drag.targets[destination - 1]).first == key(world).first &&
-        (key(drag.targets[destination]).first != key(world).first ||
-         std::abs(drag.targets[destination - 1].y - world.y) <= std::abs(drag.targets[destination].y - world.y)))
+    else if (destination && position - key(drag.targets[destination - 1]) <= key(*found) - position)
         --destination;
     drag.pendingDestination = destination;
     repaintGutter();
@@ -425,15 +414,15 @@ void Editor::dragTick() {
     const auto edge = scale(46);
     const auto y = drag.pointer.y;
     const auto outside = y < canvasTop() + edge ? y - canvasTop() - edge : y > canvasHeight_ - edge ? y - canvasHeight_ + edge : 0;
-    if (outside) {
+    if (outside && !autoscroll_) {
         drag.scrollRemainder += std::clamp(outside * 16.0, -1350.0, 1350.0) * elapsed / 1000.0;
         const int step = static_cast<int>(drag.scrollRemainder);
         drag.scrollRemainder -= step;
         if (step) {
             const auto old = scrollPosition().y;
             const auto limit = scrollbar(false).limit;
-            const auto next = std::clamp(old + step, std::min(0L, old), std::max<LONG>(limit, old));
-            viewportScroll_.y = next;
+            const auto next = std::clamp<LONG>(old + step, 0, limit);
+            scrollTo(false, next);
             if (old != next) dragTo(drag.pointer);
         }
     }
@@ -454,14 +443,17 @@ void Editor::finishDrag(bool commit) {
         drag_.reset();
         if (GetCapture() == workspace_) ReleaseCapture();
         if (commit) {
-            pendingHandleClick_ = HandleClick{key, higher, ctrl, shift, alt};
-            SetFocus(edit_);
-            SetTimer(window_, handleClickTimer, GetDoubleClickTime(), nullptr);
+            if (higher) {
+                pendingHandleClick_ = HandleClick{key, higher, ctrl, shift, alt};
+                SetFocus(edit_);
+                SetTimer(window_, handleClickTimer, GetDoubleClickTime(), nullptr);
+            } else selectHandle(key, false, ctrl, shift, alt);
         }
         return;
     }
     if (commit && drag.destination != drag.pendingDestination) retargetDrag(drag.pendingDestination);
     if (drag.compact) rebuildDrag(false);
+    endAutoscroll();
     drag.settling = true;
     drag.dropped = commit && drag.preview.has_value();
     drag.snapFrom = {drag.pointer.x + drag.grabOffset.x, drag.pointer.y + drag.grabOffset.y};
@@ -494,6 +486,51 @@ void Editor::completeDrag() {
     synchronize(false);
     SetFocus(edit_);
     repaintGutter();
+}
+
+std::vector<RECT> Editor::dragBlockBounds(const Projection& view, const std::vector<CanvasRow>& rows,
+                                          const std::vector<Page>& pages, const Spread& spread) const {
+    std::vector<RECT> blocks;
+    if (!settings_.workflow.hiddenBlock || rows.empty()) return blocks;
+    for (const auto& fold : view.folds) {
+        if (!fold.marker.length()) continue;
+        const auto start = view.toDisplay(fold.section);
+        const auto end = std::max(fold.secondRow.end, fold.lastRow.end) - 1;
+        if (settings_.paged) {
+            const auto first = pageIndexAt(pages, start);
+            const auto last = pageIndexAt(pages, end);
+            for (auto page = first; page <= last; ++page) {
+                const auto sheet = spread.sheets[page];
+                const auto body = paperBody(sheet);
+                const auto head = page == first ? pages[page].rowAt(start) : 0;
+                const auto tail = page == last ? pages[page].rowAt(end) + 1 : pages[page].rows.size();
+                if (head < tail) blocks.push_back({std::max(sheet.left + scale(2), body.left - scale(48)),
+                    body.top + pageUnit(static_cast<int>(head) * paperLine), body.right,
+                    body.top + pageUnit(static_cast<int>(tail) * paperLine)});
+            }
+        } else {
+            const auto grip = marginGrip();
+            const auto left = (grip.left + grip.right) / 2;
+            const auto top = rowPoint(rows, start).y;
+            const auto bottom = rowPoint(rows, end).y + plainLine_;
+            blocks.push_back({left, top, canvasWidth_, bottom});
+        }
+    }
+    return blocks;
+}
+
+void Editor::drawDragBlocks(HDC dc) {
+    if (!drag_ || !drag_->moved || !settings_.workflow.hiddenBlock) return;
+    const auto saved = SaveDC(dc);
+    IntersectClipRect(dc, 0, canvasTop(), canvasWidth_, canvasHeight_);
+    const auto scroll = scrollPosition();
+    for (auto block : drag_->preview ? drag_->targetFoldBlocks : drag_->foldBlocks) {
+        OffsetRect(&block, settings_.paged ? -scroll.x : 0, -scroll.y);
+        if (!settings_.paged && settings_.wrap) block.right = wrapGuideEdge();
+        if (block.bottom > canvasTop() && block.top < canvasHeight_ && !IsRectEmpty(&block))
+            fill(dc, block, foldBlockColor());
+    }
+    RestoreDC(dc, saved);
 }
 
 void Editor::drawDrag(HDC dc, bool drawFloating) {

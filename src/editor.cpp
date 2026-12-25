@@ -50,6 +50,8 @@ HWND addDialogControl(HWND dialog, const wchar_t* type, const wchar_t* value, DW
 Editor::Editor(HINSTANCE instance) : instance_(instance) {
     ini_ = programPath().parent_path() / L"CleanSlate.ini";
     icon_ = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_CLEANSLATE));
+    grabbingCursor_ = LoadCursorW(instance_, MAKEINTRESOURCEW(IDC_GRABBING_CURSOR));
+    if (!grabbingCursor_) grabbingCursor_ = LoadCursorW(nullptr, IDC_HAND);
 }
 
 bool Editor::create(int show) {
@@ -313,6 +315,7 @@ LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
         if (wParam == headerTimer || wParam == statusTimer) animateBar(wParam == statusTimer);
         if (wParam == dragTimer) dragTick();
+        if (wParam == autoscrollTimer) tickAutoscroll();
         if (wParam == handleClickTimer) finishHandleClick(true);
         if (wParam == rollTimer) animateRoll();
         if (wParam == caretTimer) {
@@ -424,6 +427,10 @@ bool Editor::preTranslate(const MSG& message) {
         endResize();
         SetWindowPos(window_, nullptr, start.left, start.top, start.right - start.left, start.bottom - start.top,
             SWP_NOZORDER | SWP_NOACTIVATE);
+        return true;
+    }
+    if (autoscroll_ && down && key == VK_ESCAPE) {
+        endAutoscroll();
         return true;
     }
     if (drag_) {
@@ -598,6 +605,7 @@ void Editor::reset(std::wstring text, std::filesystem::path file, TextFormat for
     structureLevel_ = 1;
     typing_ = false;
     selectionBackward_ = false;
+    endAutoscroll();
     folded_.clear();
     clearSectionCycle();
     viewportScroll_ = {};
@@ -840,7 +848,8 @@ void Editor::moveCurrent(int step, bool fromDialog) {
     if (!target) return;
 
     auto move = document_.previewSplice(moving, *target, level > 1, settings_.workflow.combinePartial,
-        settings_.workflow.smartMerge, join && step < 0, join && step > 0);
+        settings_.workflow.smartMerge, join && step < 0, join && step > 0,
+        settings_.workflow.mergeHyphenatedBreaks);
     if (!move) return;
     auto inserted = move->selectionRanges.front();
     std::vector<ParagraphFragment> retained;
@@ -886,7 +895,11 @@ void Editor::commitMove(MovePreview move, std::span<const ParagraphFragment> pie
     document_.rememberView(historyView());
     const auto selection = document_.selection();
     if (move.map(selection.start) > move.map(selection.end)) selectionBackward_ = !selectionBackward_;
-    for (auto& key : folded_) key.start = move.map(key.start);
+    for (auto& fold : folded_) {
+        fold.end = move.map(fold.end - 1) + 1;
+        fold.key.start = move.map(fold.key.start);
+    }
+    std::erase_if(folded_, [](const CollapsedSection& fold) { return fold.key.start >= fold.end; });
     clearSectionCycle();
     document_.applyMove(std::move(move.snapshot), move, pieces);
     typing_ = false;
@@ -1084,7 +1097,7 @@ INT_PTR CALLBACK presetNameProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
 
 void updatePresetButtons(HWND dialog, const SettingsDraft& draft) {
     const auto index = SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0);
-    const bool saved = index >= 0 && static_cast<std::size_t>(index) < draft.presets.size();
+    const bool saved = index > 0 && static_cast<std::size_t>(index) < draft.presets.size();
     EnableWindow(GetDlgItem(dialog, IDC_RENAME_PRESET), saved);
     EnableWindow(GetDlgItem(dialog, IDC_REMOVE_PRESET), saved);
 }
@@ -1174,6 +1187,10 @@ void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& dr
     showAnalysis(dialog, settings.analysis);
     CheckDlgButton(dialog, IDC_COMBINE_PARTIAL, settings.workflow.combinePartial ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_SMART_MERGE, settings.workflow.smartMerge ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_MIN_WINDOWED_MARGIN, settings.minimumWindowedMargin ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_SELECT_PARENT, settings.workflow.selectParentOnDoubleClick ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_MERGE_HYPHENATED, settings.workflow.mergeHyphenatedBreaks ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(GetDlgItem(dialog, IDC_MERGE_HYPHENATED), settings.workflow.smartMerge);
     CheckDlgButton(dialog, IDC_HIDDEN_BLOCK, settings.workflow.hiddenBlock ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_HIDDEN_INFO, settings.workflow.hiddenInfo ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs ? BST_CHECKED : BST_UNCHECKED);
@@ -1192,7 +1209,7 @@ void displaySettingsPage(HWND dialog, bool document) {
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         const auto id = GetDlgCtrlID(child);
         if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL) continue;
-        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_HIDDEN_BLOCK) ||
+        const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_MERGE_HYPHENATED) ||
             (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 24);
         ShowWindow(child, document == behavior ? SW_SHOWNA : SW_HIDE);
     }
@@ -1341,6 +1358,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         updatePresetButtons(dialog, *draft);
         return TRUE;
     }
+    if (id == IDC_SMART_MERGE && HIWORD(wParam) == BN_CLICKED)
+        EnableWindow(GetDlgItem(dialog, IDC_MERGE_HYPHENATED), IsDlgButtonChecked(dialog, IDC_SMART_MERGE) == BST_CHECKED);
     if (!draft->filling && ((id >= IDC_FACTOR_FIRST && id <= IDC_CAP_ENABLED) ||
         id == IDC_OPENING_NUMBER || id == IDC_NUMBER_MULTIPLIER || id == IDC_NUMBER_CHARACTERS ||
         (id >= IDC_FOLLOWING_EMPTY && id <= IDC_FOLLOWING_CAP)) &&
@@ -1354,7 +1373,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     if (id >= IDC_ADD_PRESET && id <= IDC_REMOVE_PRESET && HIWORD(wParam) == BN_CLICKED) {
         const auto selected = static_cast<std::size_t>(SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0));
         const auto named = selected < draft->presets.size();
-        if (id != IDC_ADD_PRESET && !named) return TRUE;
+        if (id != IDC_ADD_PRESET && (!named || !selected)) return TRUE;
         if (id == IDC_REMOVE_PRESET) {
             draft->unsaved = draft->presets[selected].rules;
             draft->presets.erase(draft->presets.begin() + selected);
@@ -1515,11 +1534,14 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             SetFocus(GetDlgItem(dialog, IDC_DRAG_COLLAPSE));
             return TRUE;
         }
+        changes.minimumWindowedMargin = IsDlgButtonChecked(dialog, IDC_MIN_WINDOWED_MARGIN) == BST_CHECKED;
         changes.workflow = {IsDlgButtonChecked(dialog, IDC_COMBINE_PARTIAL) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_SMART_MERGE) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_HIDDEN_INFO) == BST_CHECKED,
             IsDlgButtonChecked(dialog, IDC_EDITED_PARAGRAPHS) == BST_CHECKED, static_cast<int>(collapse),
-            IsDlgButtonChecked(dialog, IDC_HIDDEN_BLOCK) == BST_CHECKED};
+            IsDlgButtonChecked(dialog, IDC_HIDDEN_BLOCK) == BST_CHECKED,
+            IsDlgButtonChecked(dialog, IDC_SELECT_PARENT) == BST_CHECKED,
+            IsDlgButtonChecked(dialog, IDC_MERGE_HYPHENATED) == BST_CHECKED};
         editor->settings_ = changes;
         EndDialog(dialog, IDOK);
         return TRUE;

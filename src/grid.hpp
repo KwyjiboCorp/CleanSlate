@@ -32,7 +32,7 @@ constexpr Offset nextColumn(wchar_t unit, Offset column) {
     return unit == L'\t' ? column + 4 - column % 4 : column + (unit != L'\u200b');
 }
 
-std::wstring inlinePaste(std::wstring_view text);
+std::wstring inlinePaste(std::wstring_view text, bool mergeHyphenated = false);
 Offset gridColumns(std::wstring_view line);
 GridPoint gridPoint(std::wstring_view text, std::span<const Range> lines, Offset offset);
 Offset columnOffset(std::wstring_view line, Offset column);

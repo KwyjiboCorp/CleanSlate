@@ -40,22 +40,27 @@ bool TextGrid::empty() const {
     return !width || std::none_of(rows.begin(), rows.end(), [](const auto& row) { return !row.empty(); });
 }
 
-std::wstring inlinePaste(std::wstring_view text) {
+std::wstring inlinePaste(std::wstring_view text, bool mergeHyphenated) {
     std::wstring result;
     result.reserve(text.size());
     const auto padding = [](wchar_t ch) { return ch == L' ' || ch == L'\t'; };
     Offset start = 0;
+    bool previousHyphenMayJoin = false;
     while (start < text.size()) {
         const auto boundary = text.find_first_of(L"\r\n\f", start);
         auto end = std::min(boundary, text.size());
         while (start < end && padding(text[start])) ++start;
         while (end > start && padding(text[end - 1])) --end;
-        if (start < end) {
-            if (!result.empty()) result += L' ';
-            result.append(text.substr(start, end - start));
+        const auto line = text.substr(start, end - start);
+        if (!line.empty()) {
+            if (previousHyphenMayJoin && joinsHyphenatedWord(result, line)) result.pop_back();
+            else if (!result.empty()) result += L' ';
+            result.append(line);
         }
         if (boundary == std::wstring_view::npos) break;
+        previousHyphenMayJoin = mergeHyphenated && !line.empty() && end == boundary && text[boundary] != pageBreakCharacter;
         start = boundary + 1;
+        if (text[boundary] == L'\r' && start < text.size() && text[start] == L'\n') ++start;
     }
     return result;
 }

@@ -31,7 +31,7 @@ Editor::PlainLayout Editor::makePlainLayout(std::wstring_view text, std::span<co
             layout.hyphens.push_back(hyphen);
         }
         layout.width = settings_.wrapSnap == WrapSnap::pageWidth ? paperWidth - 2 * paperMargin :
-            layout.columns * std::max(1, asciiAdvance_);
+            layout.columns * wrapCell();
         return layout;
     }
 
@@ -69,7 +69,7 @@ void Editor::updatePlainLayout() {
     if (settings_.wrap) {
         plain_.columns = wrapColumns();
         plain_.width = settings_.wrapSnap == WrapSnap::pageWidth ? paperWidth - 2 * paperMargin :
-            plain_.columns * std::max(1, asciiAdvance_);
+            plain_.columns * wrapCell();
         const auto wrapped = plainWrappedRows(document_.text(), document_.lines());
         plain_.hyphens.resize(plain_.rows.size());
         for (std::size_t n = 0; n < plain_.rows.size(); ++n) {
@@ -82,13 +82,15 @@ void Editor::updatePlainLayout() {
         }
     } else {
         for (const auto row : plain_.rows)
-            plain_.width = std::max(plain_.width, static_cast<int>(gridColumns(segment(projection_.text, row))) * std::max(1, asciiAdvance_));
+            plain_.width = std::max(plain_.width, static_cast<int>(gridColumns(segment(projection_.text, row))) * wrapCell());
     }
 }
 
+int Editor::wrapCell() const { return std::max(1, asciiAdvance_ ? asciiAdvance_ : asciiWidths_[L' ']); }
+
 int Editor::storedWrapColumns() const {
     return settings_.wrapColumns ? settings_.wrapColumns :
-        std::max(1, (paperWidth - 2 * paperMargin) / std::max(1, asciiAdvance_));
+        std::max(1, (paperWidth - 2 * paperMargin) / wrapCell());
 }
 
 bool Editor::wrapSnapped() const {
@@ -96,7 +98,7 @@ bool Editor::wrapSnapped() const {
     if (settings_.wrapSnap == WrapSnap::always) return true;
     if (settings_.wrapSnap == WrapSnap::never || settings_.wrapSnap == WrapSnap::pageWidth) return false;
     const auto stored = plainBody().left + viewportScroll_.x +
-        pageUnit(storedWrapColumns() * std::max(1, asciiAdvance_)) + scale(gutterWidth);
+        pageUnit(storedWrapColumns() * wrapCell()) + scale(gutterWidth);
     return stored > canvasWidth_ - scale(settings_.wrapPadding);
 }
 
@@ -104,24 +106,24 @@ int Editor::wrapGuideEdge() const {
     if (settings_.wrapSnap == WrapSnap::pageWidth)
         return plainBody().left + pageUnit(paperWidth - 2 * paperMargin) + scale(gutterWidth);
     if (!wrapSnapped())
-        return plainBody().left + pageUnit(zoomWrapColumns_.value_or(storedWrapColumns()) * std::max(1, asciiAdvance_)) + scale(gutterWidth);
-    const auto first = plainBody().left + viewportScroll_.x + pageUnit(std::max(1, asciiAdvance_)) + scale(gutterWidth);
+        return plainBody().left + pageUnit(zoomWrapColumns_.value_or(storedWrapColumns()) * wrapCell()) + scale(gutterWidth);
+    const auto first = plainBody().left + viewportScroll_.x + pageUnit(wrapCell()) + scale(gutterWidth);
     return std::max<int>(first, canvasWidth_ - scale(std::max(settings_.wrapPadding, settings_.wrapSnapOffset)));
 }
 
 int Editor::wrapTextEdge() const {
     const auto guide = wrapGuideEdge() - scale(gutterWidth);
     return settings_.wrapSnap == WrapSnap::pageWidth ? guide :
-        std::min<int>(guide, plainBody().left + pageUnit(wrapColumns() * std::max(1, asciiAdvance_)));
+        std::min<int>(guide, plainBody().left + pageUnit(wrapColumns() * wrapCell()));
 }
 
 int Editor::wrapColumns() const {
     if (settings_.wrapSnap == WrapSnap::pageWidth)
-        return std::max(1, (paperWidth - 2 * paperMargin) / std::max(1, asciiWidths_[L' ']));
+        return std::max(1, (paperWidth - 2 * paperMargin) / wrapCell());
     if (zoomWrapColumns_) return *zoomWrapColumns_;
     if (!wrapSnapped()) return storedWrapColumns();
     const auto width = wrapGuideEdge() - (plainBody().left + viewportScroll_.x) - scale(gutterWidth);
-    return std::max(1, static_cast<int>(std::floor(width / (pageScale_ * std::max(1, asciiAdvance_)) + 1e-6)));
+    return std::max(1, static_cast<int>(std::floor(width / (pageScale_ * wrapCell()) + 1e-6)));
 }
 
 RECT Editor::wrapGrip() const {
@@ -143,7 +145,7 @@ void Editor::moveWrapGrip(POINT point) {
         settings_.wrapSnapOffset = offset > settings_.wrapPadding ? offset : 0;
     } else {
         const auto columns = std::clamp(static_cast<int>(std::lround((x - plainBody().left - scale(gutterWidth)) /
-            (pageScale_ * std::max(1, asciiAdvance_)))), 1, 100000);
+            (pageScale_ * wrapCell()))), 1, 100000);
         if (columns == storedWrapColumns() && !previousOverride) return;
         settings_.wrapColumns = columns;
     }
@@ -240,6 +242,87 @@ Editor::Scrollbar Editor::scrollbar(bool horizontal) const {
     return bar;
 }
 
+std::optional<LONG> Editor::visibleCaretY() const {
+    if (!edit_ || !plainLine_ || !workspaceWidth_ || placement_ || drag_) return {};
+    const auto selection = document_.selection();
+    const auto caret = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(selectionBackward_ ? selection.start : selection.end);
+    if (caret.y < canvasTop() || caret.y + plainLine_ > canvasHeight_) return {};
+    return caret.y;
+}
+
+void Editor::anchorCaretY(std::optional<LONG> y) {
+    if (!y) return;
+    const auto selection = document_.selection();
+    const auto caret = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(selectionBackward_ ? selection.start : selection.end);
+    const auto safeY = std::clamp(*y, static_cast<LONG>(canvasTop()), std::max<LONG>(canvasTop(), canvasHeight_ - plainLine_));
+    scrollTo(false, viewportScroll_.y + caret.y - safeY);
+}
+
+void Editor::beginAutoscroll(POINT point) {
+    if (!scrollbar(true).limit && !scrollbar(false).limit) return;
+    autoscroll_ = Autoscroll{point, GetTickCount64()};
+    if (!drag_) SetCapture(workspace_);
+    SetTimer(window_, autoscrollTimer, 16, nullptr);
+    repaintGutter();
+}
+
+void Editor::endAutoscroll() {
+    if (!autoscroll_) return;
+    autoscroll_.reset();
+    KillTimer(window_, autoscrollTimer);
+    if (!drag_ && GetCapture() == workspace_) ReleaseCapture();
+    refreshWorkspaceCursor();
+    repaintGutter();
+}
+
+void Editor::tickAutoscroll() {
+    if (!autoscroll_) return;
+    if (GetActiveWindow() != window_ || GetCapture() != workspace_ || busy()) {
+        endAutoscroll();
+        return;
+    }
+    auto& scroll = *autoscroll_;
+    const auto tick = GetTickCount64();
+    const auto elapsed = std::min<ULONGLONG>(tick - scroll.updated, 50);
+    scroll.updated = tick;
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    ScreenToClient(workspace_, &pointer);
+    const auto distance = [&](LONG delta, double& remainder) {
+        const auto magnitude = std::max<LONG>(0, std::abs(delta) - scale(9));
+        if (!magnitude) remainder = 0.0;
+        const auto speed = std::min(24.0 * magnitude, static_cast<double>(scale(2000)));
+        remainder += std::copysign(speed, static_cast<double>(delta)) * elapsed / 1000.0;
+        const auto step = static_cast<LONG>(remainder);
+        remainder -= step;
+        return step;
+    };
+    const auto before = viewportScroll_;
+    scrollTo({before.x + distance(pointer.x - scroll.origin.x, scroll.x),
+              before.y + distance(pointer.y - scroll.origin.y, scroll.y)});
+    if (drag_ && (before.x != viewportScroll_.x || before.y != viewportScroll_.y)) dragTo(pointer);
+}
+
+void Editor::drawAutoscroll(HDC dc) const {
+    if (!autoscroll_) return;
+    const auto at = autoscroll_->origin;
+    const auto ink = palette().muted;
+    const auto radius = scale(10);
+    const RECT bounds{at.x - radius, at.y - radius, at.x + radius + 1, at.y + radius + 1};
+    const auto brush = CreateSolidBrush(palette().chrome);
+    const auto pen = CreatePen(PS_SOLID, 1, ink);
+    const auto oldBrush = SelectObject(dc, brush);
+    const auto oldPen = SelectObject(dc, pen);
+    Ellipse(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+    const auto arm = scale(5);
+    stroke(dc, ink, at.x - arm, at.y, at.x + arm + 1, at.y);
+    stroke(dc, ink, at.x, at.y - arm, at.x, at.y + arm + 1);
+}
+
 void Editor::scrollTo(POINT position) {
     position.x = std::clamp<LONG>(position.x, 0, scrollbar(true).limit);
     position.y = std::clamp<LONG>(position.y, 0, scrollbar(false).limit);
@@ -300,11 +383,14 @@ LRESULT Editor::wheel(UINT message, WPARAM wParam, LPARAM lParam) {
     const bool across = message == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT);
     UINT units = 3;
     SystemParametersInfoW(across ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &units, 0);
-    const int amount = units == WHEEL_PAGESCROLL ? canvasHeight_ - canvasTop()
-        : static_cast<int>(units) * (across ? advance_ : plainLine_);
+    const std::int64_t amount = units == WHEEL_PAGESCROLL ? canvasHeight_ - canvasTop()
+        : static_cast<std::int64_t>(units) * (across ? advance_ : plainLine_);
     const auto bar = scrollbar(across);
     const int direction = message == WM_MOUSEHWHEEL ? 1 : -1;
-    scrollTo(across, bar.offset + direction * amount * GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+    const auto target = std::clamp<std::int64_t>(
+        bar.offset + direction * amount * GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA, 0, bar.limit);
+    if (target == bar.offset) return 0;
+    scrollTo(across, static_cast<int>(target));
     if (drag_) dragTo(drag_->pointer);
     return 0;
 }
@@ -374,7 +460,7 @@ void Editor::drawScrollSelection(HDC dc, const Scrollbar& bar) const {
     GetCursorPos(&pointer);
     ScreenToClient(workspace_, &pointer);
     if (const auto handle = handleAt(pointer))
-        if (const auto section = document_.structure().sectionAt(handleKey(*handle)))
+        if (const auto section = sectionRange(handleKey(*handle)))
             draw(*section, dark_ ? RGB(79, 78, 105) : RGB(216, 218, 237), -2, true);
 }
 

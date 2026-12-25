@@ -358,6 +358,12 @@ void inlineClipboard() {
     require(inlinePaste(L" \t Alpha  middle \t\r\n \r\n\t Beta \r Gamma \t") ==
         L"Alpha  middle Beta Gamma", "Inline paste cleans seams and edges");
     require(inlinePaste(L"\t\r\n  \n").empty(), "Whitespace-only clipboard inserts nothing");
+    require(inlinePaste(L"inter-\r\n\tnational pre\u2010\nview", true) == L"international preview",
+        "Smart flattening joins word continuations with ASCII and Unicode hyphens");
+    require(inlinePaste(L"anti-\nwar") == L"anti- war", "Plain inline paste keeps hyphens");
+    require(inlinePaste(L"end- \nnext end-\n\nnext 13-\n14 page-\fbreak", true) ==
+        L"end- next end- next 13- 14 page- break",
+        "Hyphen merging respects literal spacing, paragraph gaps, nonletters and page breaks");
 
     const std::wstring mixed = L"abcd\nxyzz\nend";
     const auto copied = copyMixedGrid(mixed, logicalRows(mixed), std::vector<Range>{{0, 1}, {2, 4}, {7, 9}, {10, 11}},
@@ -418,6 +424,11 @@ void configurableHierarchyAndSplices() {
         "Partial fragments can merge with cleaned whitespace while rectangle groups stay separate");
     require(document.fragmentText(fragments, false, true) == L"one  \n\n  two\n\nrect",
         "Disabling combination keeps fragments separated");
+    Document hyphenated;
+    hyphenated.reset(L"An inter-\n\tnational example");
+    const auto pieces = hyphenated.fragments(std::array{Range{3, 9}, Range{11, 19}});
+    require(hyphenated.fragmentText(pieces, true, true, true) == L"international",
+        "Smart partial selection merging removes a hyphen across its original line break");
 }
 
 void compactFoldLayout() {

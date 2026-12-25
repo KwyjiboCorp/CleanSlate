@@ -231,14 +231,31 @@ void Editor::finishTextDrag(POINT point, bool drop) {
     const bool linear = !rectangleAnchor_ && retainedRectangleBreaks_.empty() && ranges.size() == 1;
     if (linear && text != document_.text()) {
         const auto source = ranges.front();
-        for (auto& key : folded_) {
-            if (!drag.copy && source.start <= key.start && key.start < source.end) {
-                key.start = at + key.start - source.start;
-            } else {
-                if (!drag.copy && key.start >= source.end) key.start -= source.length();
-                if (key.start >= at) key.start += copied.text.size();
+        std::erase_if(folded_, [&](const CollapsedSection& fold) {
+            const auto body = fold.range();
+            const bool movesEntireFold = source.start <= body.start && body.end <= source.end;
+            const bool partialMove = !drag.copy && source.start < body.end && body.start < source.end && !movesEntireFold;
+            const auto destination = target->offset;
+            return partialMove || (body.start < destination && destination < body.end);
+        });
+        if (!drag.copy) {
+            for (auto& fold : folded_) {
+                if (source.start <= fold.key.start && fold.end <= source.end) {
+                    const auto length = fold.range().length();
+                    fold.key.start = at + fold.key.start - source.start;
+                    fold.end = fold.key.start + length;
+                } else {
+                    if (fold.key.start >= source.end) {
+                        fold.key.start -= source.length();
+                        fold.end -= source.length();
+                    }
+                    if (fold.key.start >= at) {
+                        fold.key.start += copied.text.size();
+                        fold.end += copied.text.size();
+                    }
+                }
             }
-        }
+        } else shiftFolds({at, at}, copied.text.size());
     }
     clearMultipleSelection();
     applyGridEdit({std::move(text), {at, at + copied.text.size()}}, !linear, std::move(before));

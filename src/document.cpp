@@ -76,6 +76,14 @@ const std::ctype<wchar_t>& characterTypes() {
 }
 } // namespace
 
+bool joinsHyphenatedWord(std::wstring_view left, std::wstring_view right) {
+    constexpr std::wstring_view hyphens = L"-\u00ad\u058a\u2010\u2011\u2012\u2013\ufe63\uff0d";
+    if (left.size() < 2 || right.empty() || hyphens.find(left.back()) == hyphens.npos) return false;
+    const auto& types = characterTypes();
+    return types.is(std::ctype_base::alpha, left[left.size() - 2]) &&
+        types.is(std::ctype_base::alpha, right.front());
+}
+
 std::optional<int> parseMultiplier(std::wstring_view value) {
     if (value.empty()) return std::nullopt;
     const bool negative = value.front() == L'-';
@@ -478,7 +486,7 @@ struct FragmentText {
 };
 
 FragmentText assembleFragments(std::wstring_view text, std::span<const ParagraphFragment> pieces,
-                               bool combine, bool smart, std::span<const Range> prefixes = {}) {
+                               bool combine, bool smart, bool mergeHyphenated, std::span<const Range> prefixes = {}) {
     FragmentText assembled;
     auto& output = assembled.text;
     const auto space = [](wchar_t unit) { return unit != pageBreakCharacter && trivialCharacter(unit); };
@@ -496,9 +504,20 @@ FragmentText assembleFragments(std::wstring_view text, std::span<const Paragraph
                     const auto end = output.size();
                     const auto previousStart = assembled.offsets.back().destination;
                     while (output.size() > previousStart && space(output.back())) output.pop_back();
-                    if (end != output.size()) assembled.offsets.back().source.end -= end - output.size();
                     while (body.start < body.end && space(text[body.start])) ++body.start;
-                    if (!output.empty() && body.length()) output += L' ';
+                    const auto followsBreak = [&](Offset leftEnd) {
+                        if (leftEnd >= body.start || text[leftEnd] != L'\n') return false;
+                        const auto gap = segment(text, {leftEnd + 1, body.start});
+                        return std::all_of(gap.begin(), gap.end(), [](wchar_t unit) {
+                            return unit == L' ' || unit == L'\t';
+                        });
+                    };
+                    const auto leftEnd = assembled.offsets.back().source.end - (end - output.size());
+                    const bool joinWord = mergeHyphenated && output.size() > previousStart && followsBreak(leftEnd) &&
+                        joinsHyphenatedWord(output, segment(text, body));
+                    if (joinWord) output.pop_back();
+                    assembled.offsets.back().source.end -= end - output.size();
+                    if (!joinWord && !output.empty() && body.length()) output += L' ';
                 }
             } else {
                 const bool naturalGap = !piece.rectangle && !previous->rectangle &&
@@ -517,8 +536,9 @@ FragmentText assembleFragments(std::wstring_view text, std::span<const Paragraph
 }
 } // namespace
 
-std::wstring Document::fragmentText(std::span<const ParagraphFragment> pieces, bool combine, bool smart) const {
-    return assembleFragments(current_.text, pieces, combine, smart).text;
+std::wstring Document::fragmentText(std::span<const ParagraphFragment> pieces, bool combine, bool smart,
+                                    bool mergeHyphenated) const {
+    return assembleFragments(current_.text, pieces, combine, smart, mergeHyphenated).text;
 }
 
 std::optional<Offset> Document::paragraphStepTarget(std::size_t first, std::size_t last, int direction) const {
@@ -537,7 +557,7 @@ std::optional<Offset> Document::paragraphStepTarget(std::size_t first, std::size
 }
 
 std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFragment> pieces,
-        Offset target, bool carrySeparator, bool combine, bool smart, bool joinPrevious, bool joinNext) const {
+        Offset target, bool carrySeparator, bool combine, bool smart, bool joinPrevious, bool joinNext, bool mergeHyphenated) const {
     const auto& text = current_.text;
     if (pieces.empty() || target > text.size()) return std::nullopt;
     const auto& paragraphs = structure_.paragraphs;
@@ -565,7 +585,7 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
         }
         removed.push_back(cut);
     }
-    auto payload = assembleFragments(text, pieces, combine, smart, prefixes);
+    auto payload = assembleFragments(text, pieces, combine, smart, mergeHyphenated, prefixes);
     if (payload.text.empty()) return std::nullopt;
     const auto leading = prefixes.front();
     std::sort(removed.begin(), removed.end(), [](Range left, Range right) { return left.start < right.start; });

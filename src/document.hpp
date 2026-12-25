@@ -46,13 +46,14 @@ struct StructureAnalysis {
     unsigned orderSize{1};
     unsigned cap{5};
     bool capEnabled{};
-    std::array<int, 2> blankCaps{30, 30}; // Preceding, following, in tenths of a point.
+    std::array<int, 2> blankCaps{20, 20}; // Preceding, following, in tenths of a point.
     std::array<bool, 2> blankCapEnabled{true, true};
     friend bool operator==(const StructureAnalysis&, const StructureAnalysis&) = default;
 };
 
 inline constexpr int maxMultiplierTenths = 10'000;
-[[nodiscard]] std::optional<int> parseMultiplier(std::wstring_view value);
+[[nodiscard]] bool joinsHyphenatedWord(std::wstring_view left, std::wstring_view right);
+std::optional<int> parseMultiplier(std::wstring_view value);
 [[nodiscard]] std::wstring formatTenths(std::int64_t value);
 
 struct ParagraphScore {
@@ -103,11 +104,18 @@ struct MovePreview {
     [[nodiscard]] Offset map(Offset source) const;
 };
 
+struct CollapsedSection {
+    SectionKey key;
+    Offset end{};
+    Range range() const { return {key.start, end}; }
+    bool operator==(const CollapsedSection&) const = default;
+};
+
 struct HistoryView {
     Range selection;
     bool backward{};
     std::vector<Range> ranges;
-    std::vector<SectionKey> folds;
+    std::vector<CollapsedSection> folds;
     std::vector<std::vector<Range>> rectangles;
     std::vector<ParagraphFragment> fragments;
     std::optional<SectionKey> handle, section;
@@ -142,11 +150,11 @@ public:
     [[nodiscard]] SelectionStats stats(Range range) const;
     [[nodiscard]] std::vector<ParagraphFragment> fragments(std::span<const Range> ranges,
         std::span<const Range> rectangular = {}) const;
-    [[nodiscard]] std::wstring fragmentText(std::span<const ParagraphFragment> pieces, bool combine, bool smart) const;
+    [[nodiscard]] std::wstring fragmentText(std::span<const ParagraphFragment> pieces, bool combine, bool smart, bool mergeHyphenated = false) const;
     [[nodiscard]] std::optional<Offset> paragraphStepTarget(std::size_t first, std::size_t last, int direction) const;
     [[nodiscard]] std::optional<MovePreview> previewSplice(std::span<const ParagraphFragment> pieces,
         Offset target, bool carrySeparator, bool combine, bool smart, bool joinPrevious = false,
-        bool joinNext = false) const;
+        bool joinNext = false, bool mergeHyphenated = false) const;
     void replace(Range span, std::wstring_view inserted, Range selection, bool mergeUndo = false);
     void apply(Snapshot next, bool mergeUndo = false);
     void applyMove(Snapshot next, const MovePreview& move, std::span<const ParagraphFragment> pieces);

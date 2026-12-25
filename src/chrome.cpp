@@ -683,15 +683,32 @@ void Editor::applyWrapCommand(UINT command) {
     const auto selection = document_.selection();
     const auto source = selectionBackward_ ? selection.start : selection.end;
     const auto anchor = virtualCaret_ ? gridScreen(*virtualCaret_) : caretAt(source);
+    const bool leavingPageWidth = settings_.wrapSnap == WrapSnap::pageWidth &&
+        command >= wrapAdjust && command < wrapPageWidth;
+    const auto previousEdge = wrapGuideEdge();
     zoomWrapColumns_.reset();
     if (command == wrapToggle) settings_.wrap = !settings_.wrap;
-    else settings_.wrapSnap = static_cast<WrapSnap>(command - wrapAdjust);
+    else {
+        const auto mode = static_cast<WrapSnap>(command - wrapAdjust);
+        if (leavingPageWidth) {
+            if (mode == WrapSnap::always) {
+                const auto offset = MulDiv(canvasWidth_ - previousEdge, 96, dpi_);
+                settings_.wrapSnapOffset = offset > settings_.wrapPadding ? offset : 0;
+            } else {
+                const auto textWidth = paperWidth - 2 * paperMargin;
+                const auto advance = wrapCell();
+                settings_.wrapColumns = std::max(1, static_cast<int>(std::lround(static_cast<double>(textWidth) / advance)));
+            }
+        }
+        settings_.wrapSnap = mode;
+    }
     virtualCaret_.reset();
     activeRow_.reset();
     invalidateFolds();
     synchronize(false);
     const auto point = caretAt(source);
-    scrollTo({viewportScroll_.x + point.x - anchor.x, viewportScroll_.y + point.y - anchor.y});
+    const int horizontal = leavingPageWidth ? (wrapSnapped() ? 0 : wrapGuideEdge() - previousEdge) : point.x - anchor.x;
+    scrollTo({viewportScroll_.x + horizontal, viewportScroll_.y + point.y - anchor.y});
     saveSettings();
     SetFocus(edit_);
 }

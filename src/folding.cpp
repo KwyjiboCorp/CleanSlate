@@ -7,10 +7,24 @@ namespace slate {
 std::vector<Range> Editor::foldedSections() const {
     std::vector<Range> sections;
     sections.reserve(folded_.size());
-    for (const auto key : folded_) {
-        if (const auto section = document_.structure().sectionAt(key)) sections.push_back(*section);
-    }
+    for (const auto& fold : folded_) sections.push_back(fold.range());
     return sections;
+}
+
+std::optional<Range> Editor::sectionRange(SectionKey key) const {
+    const auto fixed = std::find_if(folded_.begin(), folded_.end(),
+        [&](const CollapsedSection& fold) { return fold.key == key; });
+    if (fixed != folded_.end()) return fixed->range();
+    return document_.structure().sectionAt(key);
+}
+
+void Editor::shiftFolds(Range replaced, Offset inserted) {
+    for (auto& fold : folded_) {
+        if (fold.key.start >= replaced.end) {
+            fold.key.start = fold.key.start - replaced.length() + inserted;
+            fold.end = fold.end - replaced.length() + inserted;
+        }
+    }
 }
 
 std::optional<SectionKey> Editor::foldedKey(const Projection::Fold& fold) const {
@@ -18,10 +32,8 @@ std::optional<SectionKey> Editor::foldedKey(const Projection::Fold& fold) const 
 }
 
 std::optional<SectionKey> Editor::foldedKey(Range section) const {
-    for (const auto key : folded_) {
-        if (key.start == section.start && document_.structure().sectionAt(key) == section)
-            return key;
-    }
+    for (const auto& fold : folded_)
+        if (fold.range() == section) return fold.key;
     return std::nullopt;
 }
 
@@ -66,14 +78,14 @@ void Editor::refreshProjection() {
     if (folded_.empty()) projection_ = {document_.text(), {}};
     else {
         const auto rows = apparentRows(document_.text(), printed);
-        std::erase_if(folded_, [&](SectionKey key) {
-            const auto section = document_.structure().sectionAt(key);
-            if (!section) return true;
+        std::erase_if(folded_, [&](const CollapsedSection& fold) {
+            const auto section = fold.range();
+            if (!section.length() || section.end > document_.text().size()) return true;
             const auto at = [&](Offset offset) {
                 return std::lower_bound(rows.begin(), rows.end(), offset,
                     [](Range row, Offset start) { return row.start < start; });
             };
-            return at(section->end) - at(section->start) <= 3;
+            return at(section.end) - at(section.start) <= 3;
         });
         projection_ = projectCompactFolds(document_.text(), foldedSections(), rows, settings_.workflow.hiddenInfo);
     }
@@ -118,7 +130,7 @@ void Editor::openFoldMenu(POINT point) {
     if (!handle || popup_ != Popup::none) return;
     const auto key = handleKey(*handle);
     if (!handle->higher || key != sectionCycle_) clearSectionCycle();
-    const auto section = *document_.structure().sectionAt(key);
+    const auto section = *sectionRange(key);
     const auto outer = outerFoldAt(key.start);
     const bool folded = outer.has_value() || foldedKey(section).has_value();
     const auto brush = CreateSolidBrush(palette().chrome);
@@ -153,13 +165,12 @@ void Editor::openFoldMenu(POINT point) {
 
 void Editor::expandForEdit(Range span) {
     if (folded_.empty()) return;
-    const auto& structure = document_.structure();
     const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
     const auto anchor = caretAt(caret);
-    if (!std::erase_if(folded_, [&](SectionKey key) {
-        const auto section = structure.sectionAt(key);
-        return section && (span.length() ? span.start < section->end && section->start < span.end :
-            section->start <= span.start && span.start <= section->end);
+    if (!std::erase_if(folded_, [&](const CollapsedSection& fold) {
+        const auto section = fold.range();
+        return span.length() ? span.start < section.end && section.start < span.end :
+            section.start <= span.start && span.start <= section.end;
     })) return;
     invalidateFolds();
     synchronize(false);
@@ -170,19 +181,17 @@ void Editor::expandForEdit(Range span) {
 void Editor::toggleFoldAt(SectionKey key) {
     captureSelection();
     key = outerFoldAt(key.start).value_or(key);
-    const auto section = document_.structure().sectionAt(key);
+    const auto section = sectionRange(key);
     if (!section) return;
     auto prior = historyView();
     auto before = caretAt(key.start);
     before.y = std::clamp<LONG>(before.y, canvasTop(), std::max(canvasTop(), canvasHeight_ - plainLine_));
     if (foldedKey(*section)) {
-        std::erase_if(folded_, [&](SectionKey candidate) {
-            return candidate.start == key.start && document_.structure().sectionAt(candidate) == section;
-        });
+        std::erase_if(folded_, [&](const CollapsedSection& fold) { return fold.range() == section; });
     }
     else {
         if (!canFold(*section)) return;
-        folded_.push_back(key);
+        folded_.push_back({key, section->end});
     }
     document_.recordView(std::move(prior));
     typing_ = false;

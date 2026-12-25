@@ -2,10 +2,11 @@
 #include "resource.h"
 
 IDI_CLEANSLATE ICON "CleanSlate.ico"
+IDC_GRABBING_CURSOR CURSOR "Grabbing.cur"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,6,0
-PRODUCTVERSION 0,6,6,0
+FILEVERSION 0,6,7,0
+PRODUCTVERSION 0,6,7,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -15,11 +16,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.6"
+            VALUE "FileVersion", "0.6.7"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.6"
+            VALUE "ProductVersion", "0.6.7"
         END
     END
     BLOCK "VarFileInfo"
@@ -59,6 +60,7 @@ BEGIN
     AUTOCHECKBOX "Wrap lines in Plain view", IDC_WRAP, 15, 266, 166, 12
     LTEXT "Wrap guide right padding (0-96)", -1, 15, 282, 127, 12
     EDITTEXT IDC_WRAP_PADDING, 142, 279, 38, 13, ES_NUMBER | WS_TABSTOP
+    AUTOCHECKBOX "Start with minimum margin in windowed mode", IDC_MIN_WINDOWED_MARGIN, 205, 334, 176, 12
     GROUPBOX "Status bar counts", -1, 7, 305, 181, 54
     AUTO3STATE "Characters", IDC_COUNT_CHARACTERS, 15, 316, 55, 12
     AUTO3STATE "Words", IDC_COUNT_WORDS, 75, 316, 46, 12
@@ -109,25 +111,27 @@ BEGIN
     EDITTEXT IDC_FOLLOWING_MULTIPLIER, 166, 177, 48, 13, ES_AUTOHSCROLL | WS_TABSTOP
     AUTOCHECKBOX "Cap preceding score", IDC_PRECEDING_CAP_ENABLED, 220, 60, 109, 12
     EDITTEXT IDC_PRECEDING_CAP, 326, 59, 48, 13, ES_AUTOHSCROLL | WS_TABSTOP
-    AUTOCHECKBOX "Cap following score", IDC_FOLLOWING_CAP_ENABLED, 220, 80, 109, 12
-    EDITTEXT IDC_FOLLOWING_CAP, 326, 79, 48, 13, ES_AUTOHSCROLL | WS_TABSTOP
+    AUTOCHECKBOX "Cap following score", IDC_FOLLOWING_CAP_ENABLED, 220, 179, 109, 12
+    EDITTEXT IDC_FOLLOWING_CAP, 326, 177, 48, 13, ES_AUTOHSCROLL | WS_TABSTOP
     LTEXT "Hierarchy order size", 1306, 16, 199, 139, 11
     EDITTEXT IDC_ORDER_SIZE, 166, 197, 35, 13, ES_NUMBER | WS_TABSTOP
     AUTOCHECKBOX "Cap functional order", IDC_CAP_ENABLED, 220, 198, 107, 12
     EDITTEXT IDC_ORDER_CAP, 337, 197, 37, 13, ES_NUMBER | WS_TABSTOP
-    GROUPBOX "Workflow", 1307, 7, 219, 380, 83
+    GROUPBOX "Workflow", 1307, 7, 219, 380, 119
     AUTOCHECKBOX "Combine partial paragraphs", IDC_COMBINE_PARTIAL, 16, 235, 169, 12
-    AUTOCHECKBOX "Smart in-line merger", IDC_SMART_MERGE, 16, 255, 169, 12
+    AUTOCHECKBOX "Smart in-line merger", IDC_SMART_MERGE, 16, 252, 169, 12
+    AUTOCHECKBOX "Merge hyphenated line breaks", IDC_MERGE_HYPHENATED, 27, 269, 151, 12
+    AUTOCHECKBOX "Double-click paragraph handle selects parent", IDC_SELECT_PARENT, 16, 286, 181, 12
     AUTOCHECKBOX "Additional info for hidden sections", IDC_HIDDEN_INFO, 193, 235, 179, 12
-    AUTOCHECKBOX "Show edited paragraph count", IDC_EDITED_PARAGRAPHS, 193, 255, 179, 12
-    LTEXT "Collapse drag above workspace height (%)", 1308, 16, 275, 187, 12
-    EDITTEXT IDC_DRAG_COLLAPSE, 209, 272, 35, 13, ES_NUMBER | WS_TABSTOP
-    AUTO3STATE "Order and score (shaded for handle hover)", IDC_HIERARCHY_SCORE, 193, 288, 187, 12
-    LTEXT "Shift+Enter space", 1310, 16, 309, 83, 11
-    COMBOBOX IDC_SOFT_BREAK_SPACE, 101, 306, 108, 65, CBS_DROPDOWNLIST | WS_TABSTOP
-    AUTO3STATE "Formatting signs (shaded for selection)", IDC_FORMATTING_SIGNS, 217, 306, 173, 12
-    AUTOCHECKBOX "Show page breaks in Plain view", IDC_PLAIN_PAGE_BREAKS, 16, 324, 171, 12
-    AUTOCHECKBOX "Display hidden sections as a block", IDC_HIDDEN_BLOCK, 217, 324, 171, 12
+    AUTOCHECKBOX "Show edited paragraph count", IDC_EDITED_PARAGRAPHS, 193, 285, 179, 12
+    LTEXT "Collapse drag above workspace height (%)", 1308, 16, 305, 187, 12
+    EDITTEXT IDC_DRAG_COLLAPSE, 209, 302, 35, 13, ES_NUMBER | WS_TABSTOP
+    AUTO3STATE "Order and score (shaded for handle hover)", IDC_HIERARCHY_SCORE, 217, 322, 187, 12
+    LTEXT "Shift+Enter space", 1310, 16, 322, 83, 11
+    COMBOBOX IDC_SOFT_BREAK_SPACE, 101, 319, 108, 65, CBS_DROPDOWNLIST | WS_TABSTOP
+    AUTO3STATE "Formatting signs (shaded for selection)", IDC_FORMATTING_SIGNS, 16, 340, 173, 12
+    AUTOCHECKBOX "Show page breaks in Plain view", IDC_PLAIN_PAGE_BREAKS, 193, 252, 171, 12
+    AUTOCHECKBOX "Display hidden sections as a block", IDC_HIDDEN_BLOCK, 193, 269, 171, 12
     DEFPUSHBUTTON "Save", IDOK, 278, 352, 51, 14
     PUSHBUTTON "Cancel", IDCANCEL, 335, 352, 51, 14
 END

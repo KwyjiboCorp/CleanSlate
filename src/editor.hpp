@@ -44,6 +44,7 @@ inline constexpr UINT statusTimer = 9;
 inline constexpr UINT textDragTimer = 10;
 inline constexpr UINT placementClipboardTimer = 11;
 inline constexpr UINT handleClickTimer = 12;
+inline constexpr UINT autoscrollTimer = 13;
 inline constexpr int minimumZoom = 25;
 inline constexpr int maximumZoom = 200;
 
@@ -105,6 +106,7 @@ private:
     HWND status_{};
     Paint::Buffer workspaceBuffer_, headerBuffer_, statusBuffer_;
     HICON icon_{};
+    HCURSOR grabbingCursor_{};
     HFONT uiFont_{};
     HFONT editFont_{};
     HFONT foldFont_{};
@@ -185,6 +187,7 @@ private:
     bool zoomGrab_{};
     int zoomWheelRemainder_{};
     bool marginGrab_{};
+    std::optional<int> windowedMargin_;
     int marginAnchor_{};
 
     struct PlainLayout {
@@ -239,7 +242,7 @@ private:
         int anchor{};
     };
     std::optional<ScrollGrab> scrollGrab_;
-    std::vector<SectionKey> folded_;
+    std::vector<CollapsedSection> folded_;
     std::optional<SectionKey> sectionCycle_;
     Projection projection_;
     std::size_t projectionRevision_{};
@@ -368,7 +371,7 @@ private:
         int placeholderHeight{};
         int floatingWidth{};
         std::vector<RECT> placeholders;
-        std::vector<RECT> blockedDropBands;
+        std::vector<RECT> foldBlocks, targetFoldBlocks;
         std::vector<Range> groups;
         std::vector<POINT> targets;
         std::vector<RowMotion> rows;
@@ -426,6 +429,18 @@ private:
     void configureEdit();
     void updatePlainLayout();
     POINT scrollPosition() const;
+    struct Autoscroll {
+        POINT origin;
+        ULONGLONG updated;
+        double x{}, y{};
+    };
+    std::optional<Autoscroll> autoscroll_;
+    void beginAutoscroll(POINT point);
+    void endAutoscroll();
+    void tickAutoscroll();
+    void drawAutoscroll(HDC dc) const;
+    std::optional<LONG> visibleCaretY() const;
+    void anchorCaretY(std::optional<LONG> y);
     Scrollbar scrollbar(bool horizontal) const;
     void scrollTo(bool horizontal, int offset);
     void scrollTo(POINT position);
@@ -470,6 +485,7 @@ private:
     std::size_t lineAtY(int y, int top, std::size_t count) const;
     RECT marginGrip() const;
     RECT wrapGrip() const;
+    int wrapCell() const;
     int wrapColumns() const;
     int storedWrapColumns() const;
     int wrapGuideEdge() const;
@@ -564,7 +580,13 @@ private:
     void renderWorkspace();
     void drawPage(HDC dc, std::size_t index, const Page& page);
     void drawPlainPageBreaks(HDC dc);
-    void drawFoldBlocks(HDC dc, const RECT& body, const Page* page);
+    std::optional<SectionKey> drawFoldBlocks(HDC dc, const RECT& body, const Page* page,
+                                            std::optional<POINT> hit = {}) const;
+    COLORREF foldBlockColor() const;
+    std::optional<SectionKey> foldBlockAt(POINT point) const;
+    void drawDragBlocks(HDC dc);
+    std::vector<RECT> dragBlockBounds(const Projection& view, const std::vector<CanvasRow>& rows,
+                                     const std::vector<Page>& pages, const Spread& spread) const;
     void drawRows(HDC dc, const RECT& body, std::size_t count, const Page* page);
     RECT caretBox() const;
     void drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,
@@ -581,6 +603,8 @@ private:
     std::vector<Range> apparentRows(std::wstring_view text, const std::vector<Page>* printed = nullptr) const;
     std::optional<SectionKey> foldMarkerAt(POINT point) const;
     std::vector<Range> foldedSections() const;
+    std::optional<Range> sectionRange(SectionKey key) const;
+    void shiftFolds(Range replaced, Offset inserted);
     std::optional<SectionKey> foldedKey(const Projection::Fold& fold) const;
     std::optional<SectionKey> foldedKey(Range section) const;
     void openFoldMenu(POINT point);
@@ -590,6 +614,7 @@ private:
     struct Handle { std::size_t paragraph, page; bool higher; RECT icon; };
     SectionKey handleKey(const Handle& handle) const;
     void clearSectionCycle();
+    std::optional<SectionKey> parentSection(std::size_t paragraph) const;
     struct HandleClick { SectionKey key; bool higher, ctrl, shift, alt; };
     std::optional<HandleClick> pendingHandleClick_;
     void finishHandleClick(bool select);
