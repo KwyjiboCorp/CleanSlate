@@ -45,6 +45,7 @@ inline constexpr UINT textDragTimer = 10;
 inline constexpr UINT placementClipboardTimer = 11;
 inline constexpr UINT handleClickTimer = 12;
 inline constexpr UINT autoscrollTimer = 13;
+inline constexpr UINT toolbarTimer = 14;
 inline constexpr int minimumZoom = 25;
 inline constexpr int maximumZoom = 200;
 
@@ -107,10 +108,12 @@ private:
     Paint::Buffer workspaceBuffer_, headerBuffer_, statusBuffer_;
     HICON icon_{};
     HCURSOR grabbingCursor_{};
+    std::array<HCURSOR, 8> autoscrollCursors_{};
     HFONT uiFont_{};
     HFONT editFont_{};
     HFONT foldFont_{};
     HFONT measureFont_{};
+    HFONT symbolPreviewFont_{};
     unsigned dpi_{96};
     unsigned uiDpi_{};
     int fontHeight_{};
@@ -439,6 +442,7 @@ private:
     void endAutoscroll();
     void tickAutoscroll();
     void drawAutoscroll(HDC dc) const;
+    HCURSOR autoscrollCursor(POINT pointer);
     std::optional<LONG> visibleCaretY() const;
     void anchorCaretY(std::optional<LONG> y);
     Scrollbar scrollbar(bool horizontal) const;
@@ -488,6 +492,7 @@ private:
     int wrapCell() const;
     int wrapColumns() const;
     int storedWrapColumns() const;
+    int plainWrapWidth() const;
     int wrapGuideEdge() const;
     int wrapTextEdge() const;
     std::vector<WrappedLine> plainWrappedRows(std::wstring_view text, std::span<const Range> lines) const;
@@ -574,6 +579,59 @@ private:
     std::size_t pageAt(Offset offset) const;
     std::vector<Page> makePages(std::wstring_view text) const;
     const std::vector<Page>& printedPages();
+
+    enum class ToolField : std::size_t { query, replacement, symbolFilter, count };
+    enum class ToolPart { none, button, panel, pin, retract, previous, all, next, matchCase,
+                          expandReplace, replaceOne, replaceAll, filter, grid, gridScroll, query, replacement, filterField };
+    struct ToolBox { bool open{}, pinned{}; ULONGLONG revealStarted{}; };
+    struct ToolLayout {
+        std::array<RECT, toolCount> buttons{}, panels{};
+        std::array<RECT, static_cast<std::size_t>(ToolField::count)> fields{};
+        RECT symbolGrid{}, symbolRail{}, symbolFooter{};
+    };
+    struct ToolHit { Tool tool{Tool::find}; ToolPart part{ToolPart::none}; };
+    struct Symbol { char32_t code; std::wstring name; };
+    std::array<ToolBox, toolCount> tools_{};
+    std::array<HWND, static_cast<std::size_t>(ToolField::count)> toolInputs_{};
+    HWND toolTips_{};
+    std::array<std::wstring, static_cast<std::size_t>(ToolField::count)> toolText_{};
+    std::optional<ToolField> activeToolInput_;
+    Paint::Buffer toolBuffer_;
+    std::optional<POINT> toolbarPointer_;
+    bool replaceExpanded_{}, matchCase_{}, symbolFilterOpen_{}, symbolsLoaded_{};
+    std::wstring findStatus_;
+    std::vector<Symbol> symbols_;
+    std::vector<std::size_t> symbolMatches_;
+    std::optional<std::size_t> symbolPreview_;
+    int symbolTop_{}, symbolWheel_{};
+    bool symbolScrollGrab_{};
+
+    ToolLayout toolbarLayout() const;
+    RECT toolControl(const ToolLayout& layout, Tool tool, ToolPart part) const;
+    ToolHit toolHit(POINT point) const;
+    void openTool(Tool tool, bool replace = false);
+    void closeTool(Tool tool);
+    void drawToolbar(HDC dc);
+    void drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT pointer);
+    void drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORREF ink) const;
+    void refreshToolbar();
+    void toolbarTick();
+    bool toolbarPress(POINT point);
+    bool toolbarWheel(WPARAM wParam, LPARAM lParam);
+    void focusToolInput(ToolField field);
+    void releaseToolInput(bool returnFocus);
+    bool toolInputMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result);
+    bool toolKey(HWND window, UINT key, unsigned modifiers);
+    void findCommand(ToolPart command, bool keepFocus = false);
+    void drawSymbolGrid(HDC dc, const ToolLayout& layout, POINT pointer);
+    void loadSymbols();
+    void filterSymbols();
+    std::optional<std::size_t> symbolAt(const ToolLayout& layout, POINT point, bool enlarged) const;
+    RECT symbolCell(const ToolLayout& layout, std::size_t item, bool enlarged) const;
+    int symbolColumns(const ToolLayout& layout) const;
+    int symbolScrollLimit(const ToolLayout& layout) const;
+    void scrollSymbolsToPointer(POINT point);
+    void insertSymbol(std::size_t item);
 
     void renderHeader();
     void renderStatus();

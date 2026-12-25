@@ -169,8 +169,11 @@ void Editor::resizeTo(POINT screen) {
     if (edge == HTBOTTOM || edge == HTBOTTOMLEFT || edge == HTBOTTOMRIGHT)
         rect.bottom = std::max(rect.bottom + dy, rect.top + minimumHeight);
 
+    RECT current{};
+    GetWindowRect(window_, &current);
+    if (EqualRect(&rect, &current)) return;
     SetWindowPos(window_, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-        SWP_NOZORDER | SWP_NOACTIVATE);
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
     RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
 }
 
@@ -316,6 +319,7 @@ LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (wParam == headerTimer || wParam == statusTimer) animateBar(wParam == statusTimer);
         if (wParam == dragTimer) dragTick();
         if (wParam == autoscrollTimer) tickAutoscroll();
+        if (wParam == toolbarTimer) toolbarTick();
         if (wParam == handleClickTimer) finishHandleClick(true);
         if (wParam == rollTimer) animateRoll();
         if (wParam == caretTimer) {
@@ -351,6 +355,8 @@ LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (editFont_) DeleteObject(editFont_);
         if (foldFont_) DeleteObject(foldFont_);
         if (measureFont_) DeleteObject(measureFont_);
+        if (symbolPreviewFont_) DeleteObject(symbolPreviewFont_);
+        for (auto cursor : autoscrollCursors_) if (cursor) DestroyCursor(cursor);
         PostQuitMessage(0);
         return 0;
     }
@@ -404,6 +410,7 @@ void Editor::initialize() {
     reset();
     setCleanMode(settings_.defaultClean);
     registerTextDrops();
+    SetTimer(window_, toolbarTimer, 30, nullptr);
 }
 
 bool Editor::preTranslate(const MSG& message) {
@@ -413,6 +420,13 @@ bool Editor::preTranslate(const MSG& message) {
     if (busy()) return true;
     const auto key = static_cast<UINT>(message.wParam);
     if (placementPrompt_ && (message.hwnd == edit_ || message.hwnd == window_)) return true;
+    if (std::find(toolInputs_.begin(), toolInputs_.end(), message.hwnd) != toolInputs_.end() && message.hwnd) {
+        if (!down) return false;
+        const auto mods = modifiers();
+        for (const auto action : {Action::find, Action::replaceMatches, Action::insertSymbol})
+            if (matches(settings_.keys[index(action)], key, mods)) return run(action);
+        return toolKey(message.hwnd, key, mods);
+    }
     if (key == placementKey_) {
         if (down && (message.lParam & (1L << 30))) return true;
         placementKey_ = 0;
@@ -1050,6 +1064,9 @@ bool Editor::run(Action action) {
             }
             break;
         }
+        case Action::find: openTool(Tool::find); break;
+        case Action::replaceMatches: openTool(Tool::find, true); break;
+        case Action::insertSymbol: openTool(Tool::symbols); break;
         case Action::close: SendMessageW(window_, WM_CLOSE, 0, 0); break;
         case Action::count: return false;
         }
@@ -1066,7 +1083,139 @@ struct SettingsDraft {
     std::vector<AnalysisPreset> presets;
     StructureAnalysis unsaved;
     bool filling{};
+    ToolbarSettings toolbar;
+    int toolDrag{-1};
+    int toolOver{-1};
 };
+
+void reorderToolbar(HWND list, SettingsDraft& draft, int from, int to) {
+    if (from == to) return;
+    auto& order = draft.toolbar.order;
+    const auto item = order[from];
+    if (from < to) std::move(order.begin() + from + 1, order.begin() + to + 1, order.begin() + from);
+    else if (from > to) std::move_backward(order.begin() + to, order.begin() + from, order.begin() + from + 1);
+    order[to] = item;
+    SendMessageW(list, LB_DELETESTRING, from, 0);
+    SendMessageW(list, LB_INSERTSTRING, to, reinterpret_cast<LPARAM>(toolNames[index(item)]));
+}
+
+LRESULT CALLBACK toolbarListProc(HWND list, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
+    auto& draft = *reinterpret_cast<SettingsDraft*>(data);
+    const auto rowAt = [&](LPARAM point) -> int {
+        const auto hit = SendMessageW(list, LB_ITEMFROMPOINT, 0, point);
+        const int row = LOWORD(hit);
+        RECT bounds{};
+        const POINT local{GET_X_LPARAM(point), GET_Y_LPARAM(point)};
+        if (HIWORD(hit) || row >= static_cast<int>(toolCount) ||
+            SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&bounds)) == LB_ERR || !PtInRect(&bounds, local))
+            return -1;
+        return row;
+    };
+    if (message == WM_LBUTTONDOWN) {
+        const auto row = rowAt(lParam);
+        if (row >= 0) {
+            SetFocus(list);
+            SendMessageW(list, LB_SETCURSEL, row, 0);
+            const int x = GET_X_LPARAM(lParam);
+            const int pad = MulDiv(27, GetDpiForWindow(list), 96);
+            if (x < pad) {
+                draft.toolDrag = draft.toolOver = row;
+                SetCapture(list);
+            } else if (x < pad * 2) {
+                auto& visible = draft.toolbar.visible[index(draft.toolbar.order[row])];
+                visible = !visible;
+            }
+            InvalidateRect(list, nullptr, FALSE);
+            return 0;
+        }
+    }
+    if (draft.toolDrag >= 0 && message == WM_MOUSEMOVE) {
+        const auto row = rowAt(lParam);
+        if (draft.toolOver != row) {
+            draft.toolOver = row;
+            InvalidateRect(list, nullptr, FALSE);
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        return 0;
+    }
+    if (draft.toolDrag >= 0 && message == WM_LBUTTONUP) {
+        const auto row = rowAt(lParam);
+        if (row >= 0) {
+            reorderToolbar(list, draft, draft.toolDrag, row);
+            SendMessageW(list, LB_SETCURSEL, row, 0);
+        }
+        draft.toolDrag = draft.toolOver = -1;
+        ReleaseCapture();
+        InvalidateRect(list, nullptr, FALSE);
+        return 0;
+    }
+    if (message == WM_CAPTURECHANGED) {
+        draft.toolDrag = draft.toolOver = -1;
+        InvalidateRect(list, nullptr, FALSE);
+    }
+    if (message == WM_KEYDOWN) {
+        const auto item = SendMessageW(list, LB_GETCURSEL, 0, 0);
+        if (item >= 0 && item < static_cast<LRESULT>(toolCount)) {
+            const auto row = static_cast<int>(item);
+            if (wParam == VK_SPACE) {
+                auto& visible = draft.toolbar.visible[index(draft.toolbar.order[row])];
+                visible = !visible;
+                InvalidateRect(list, nullptr, FALSE);
+                return 0;
+            }
+            if ((wParam == VK_UP || wParam == VK_DOWN) && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                const auto next = std::clamp(row + (wParam == VK_UP ? -1 : 1), 0, static_cast<int>(toolCount) - 1);
+                reorderToolbar(list, draft, row, next);
+                SendMessageW(list, LB_SETCURSEL, next, 0);
+                InvalidateRect(list, nullptr, FALSE);
+                return 0;
+            }
+        }
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(list, toolbarListProc, id);
+    return DefSubclassProc(list, message, wParam, lParam);
+}
+
+void initializeToolbarSettings(HWND dialog, SettingsDraft& draft) {
+    const auto placement = GetDlgItem(dialog, IDC_TOOLBAR_POSITION);
+    for (const auto text : {L"Follow wrapping line", L"Workspace edge"})
+        SendMessageW(placement, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+    SendMessageW(placement, CB_SETCURSEL, static_cast<WPARAM>(draft.toolbar.position), 0);
+    const auto list = GetDlgItem(dialog, IDC_TOOLBAR_LIST);
+    SendMessageW(list, LB_SETITEMHEIGHT, 0, MulDiv(34, GetDpiForWindow(dialog), 96));
+    for (const auto tool : draft.toolbar.order)
+        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(toolNames[index(tool)]));
+    SendMessageW(list, LB_SETCURSEL, 0, 0);
+    SetWindowSubclass(list, toolbarListProc, 1, reinterpret_cast<DWORD_PTR>(&draft));
+}
+
+void drawToolbarSettings(const DRAWITEMSTRUCT& item, const SettingsDraft& draft) {
+    if (item.itemID >= toolCount) return;
+    const auto tool = draft.toolbar.order[item.itemID];
+    const auto box = item.rcItem;
+    const auto dpi = GetDpiForWindow(item.hwndItem);
+    const auto unit = [&](int px) { return MulDiv(px, dpi, 96); };
+    const bool hot = (item.itemState & ODS_SELECTED) != 0;
+    fill(item.hDC, box, GetSysColor(hot ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    const auto ink = GetSysColor(hot ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
+    const int mid = (box.top + box.bottom) / 2;
+    for (int row = -1; row <= 1; ++row)
+        for (int col = 0; col < 2; ++col) {
+            const int x = box.left + unit(9 + col * 4);
+            const int y = mid + unit(row * 4);
+            fill(item.hDC, {x, y, x + unit(2), y + unit(2)}, ink);
+        }
+    RECT check{box.left + unit(30), mid - unit(7), box.left + unit(44), mid + unit(7)};
+    DrawFrameControl(item.hDC, &check, DFC_BUTTON, DFCS_BUTTONCHECK |
+        (draft.toolbar.visible[index(tool)] ? DFCS_CHECKED : 0));
+    RECT label{box.left + unit(57), box.top, box.right - unit(8), box.bottom};
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, ink);
+    DrawTextW(item.hDC, toolNames[index(tool)], -1, &label, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    if (draft.toolOver == static_cast<int>(item.itemID) && draft.toolOver != draft.toolDrag)
+        stroke(item.hDC, GetSysColor(COLOR_HOTLIGHT), box.left, box.top, box.right, box.top);
+    if (item.itemState & ODS_FOCUS) DrawFocusRect(item.hDC, &item.rcItem);
+}
 
 INT_PTR CALLBACK presetNameProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
@@ -1205,13 +1354,18 @@ void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& dr
     draft.filling = false;
 }
 
-void displaySettingsPage(HWND dialog, bool document) {
+void displaySettingsPage(HWND dialog, int page) {
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         const auto id = GetDlgCtrlID(child);
         if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL) continue;
         const bool behavior = (id >= IDC_ANALYSIS_PRESET && id <= IDC_MERGE_HYPHENATED) ||
             (id >= IDC_DOC_STATIC_FIRST && id <= IDC_DOC_STATIC_LAST) || (id >= IDC_DOC_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 24);
-        ShowWindow(child, document == behavior ? SW_SHOWNA : SW_HIDE);
+        const auto firstToolKey = IDC_KEYS_FIRST + static_cast<int>(index(Action::find));
+        const auto endToolKey = IDC_KEYS_FIRST + static_cast<int>(actionCount);
+        const bool toolbar = (id >= IDC_TOOLBAR_POSITION && id <= IDC_TOOLBAR_SHORTCUTS) ||
+            (id >= IDC_TOOLBAR_KEY_LABEL_FIRST && id < IDC_TOOLBAR_KEY_LABEL_FIRST + endToolKey - firstToolKey) ||
+            (id >= firstToolKey && id < endToolKey);
+        ShowWindow(child, page == (toolbar ? 2 : behavior ? 1 : 0) ? SW_SHOWNA : SW_HIDE);
     }
 }
 } // namespace
@@ -1220,7 +1374,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     if (message == WM_INITDIALOG) {
         const auto editor = reinterpret_cast<Editor*>(lParam);
         auto draft = std::make_unique<SettingsDraft>(SettingsDraft{editor, editor->settings_.analysisPresets,
-            editor->settings_.analysis, true});
+            editor->settings_.analysis, true, editor->settings_.toolbar});
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(draft.get()));
         const auto tab = GetDlgItem(dialog, IDC_SETTINGS_TAB);
         TCITEMW item{};
@@ -1229,6 +1383,9 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         TabCtrl_InsertItem(tab, 0, &item);
         item.pszText = const_cast<wchar_t*>(L"Document behavior");
         TabCtrl_InsertItem(tab, 1, &item);
+        item.pszText = const_cast<wchar_t*>(L"Toolbar");
+        TabCtrl_InsertItem(tab, 2, &item);
+        initializeToolbarSettings(dialog, *draft);
         const auto chooser = GetDlgItem(dialog, IDC_HEADER);
         SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fade In (gradual)"));
         SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fade"));
@@ -1269,13 +1426,18 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         for (std::size_t i = 0; i < commands.size(); ++i) {
             if (!commands[i].configurable) continue;
             const auto name = chordName(editor->settings_.keys[i]);
-            addDialogControl(dialog, L"STATIC", commands[i].label, SS_LEFT, dialogRect(dialog, 205, row + 2, 102, 11), -1);
+            const bool toolbar = i >= index(Action::find);
+            const int toolRow = toolbar ? static_cast<int>(i - index(Action::find)) : 0;
+            const auto y = toolbar ? 262 + 15 * toolRow : row;
+            addDialogControl(dialog, L"STATIC", commands[i].label, SS_LEFT,
+                dialogRect(dialog, toolbar ? 25 : 205, y + 2, 102, 11),
+                toolbar ? IDC_TOOLBAR_KEY_LABEL_FIRST + toolRow : -1);
             const auto field = addDialogControl(dialog, L"EDIT", name.c_str(), WS_TABSTOP | ES_AUTOHSCROLL,
-                dialogRect(dialog, 309, row, 70, 13), IDC_KEYS_FIRST + static_cast<int>(i), WS_EX_CLIENTEDGE);
+                dialogRect(dialog, toolbar ? 137 : 309, y, 70, 13), IDC_KEYS_FIRST + static_cast<int>(i), WS_EX_CLIENTEDGE);
             SendMessageW(field, EM_SETLIMITTEXT, 48, 0);
             SetWindowPos(field, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             previous = field;
-            row += 13;
+            if (!toolbar) row += 13;
         }
         const auto offset = dialogRect(dialog, 0, 20, 1, 1).top;
         for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
@@ -1316,7 +1478,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             std::tuple{IDC_NUMBER_CHARACTERS, 1, 1000}})
             addSpin(documentSpin++, field, low, high);
         draft->filling = false;
-        displaySettingsPage(dialog, false);
+        displaySettingsPage(dialog, 0);
         draft.release();
         return TRUE;
     }
@@ -1328,8 +1490,12 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         return FALSE;
     }
     const auto editor = draft->editor;
+    if (message == WM_DRAWITEM && wParam == IDC_TOOLBAR_LIST) {
+        drawToolbarSettings(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam), *draft);
+        return TRUE;
+    }
     if (message == WM_NOTIFY && reinterpret_cast<const NMHDR*>(lParam)->code == TCN_SELCHANGE) {
-        displaySettingsPage(dialog, TabCtrl_GetCurSel(GetDlgItem(dialog, IDC_SETTINGS_TAB)) == 1);
+        displaySettingsPage(dialog, TabCtrl_GetCurSel(GetDlgItem(dialog, IDC_SETTINGS_TAB)));
         return TRUE;
     }
     if (message == WM_NOTIFY) {
@@ -1512,12 +1678,15 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const auto rules = readAnalysis(dialog, invalid);
         if (!rules) {
             TabCtrl_SetCurSel(GetDlgItem(dialog, IDC_SETTINGS_TAB), 1);
-            displaySettingsPage(dialog, true);
+            displaySettingsPage(dialog, 1);
             MessageBoxW(dialog, L"Check the number range. Multipliers accept signed tenths. Blank-line caps must be positive.", L"Structure analysis", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dialog, invalid));
             return TRUE;
         }
         changes.analysis = *rules;
+        changes.toolbar = draft->toolbar;
+        changes.toolbar.position = SendDlgItemMessageW(dialog, IDC_TOOLBAR_POSITION, CB_GETCURSEL, 0, 0) == 1 ?
+            ToolbarPosition::workspaceEdge : ToolbarPosition::followWrapping;
         changes.plainPageBreaks = IsDlgButtonChecked(dialog, IDC_PLAIN_PAGE_BREAKS) == BST_CHECKED;
         changes.formattingSigns = static_cast<CountVisibility>(IsDlgButtonChecked(dialog, IDC_FORMATTING_SIGNS));
         changes.softBreakSpace = static_cast<SoftBreakSpace>(SendDlgItemMessageW(dialog, IDC_SOFT_BREAK_SPACE, CB_GETCURSEL, 0, 0));
@@ -1529,7 +1698,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const auto collapse = GetDlgItemInt(dialog, IDC_DRAG_COLLAPSE, &validCollapse, FALSE);
         if (!validCollapse || collapse < 1 || collapse > 100) {
             TabCtrl_SetCurSel(GetDlgItem(dialog, IDC_SETTINGS_TAB), 1);
-            displaySettingsPage(dialog, true);
+            displaySettingsPage(dialog, 1);
             MessageBoxW(dialog, L"Enter a percentage from 1 to 100.", L"Workflow", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dialog, IDC_DRAG_COLLAPSE));
             return TRUE;

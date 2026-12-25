@@ -497,11 +497,17 @@ void openingRulesAndGapSteps() {
     analysis.enabled = {false, false, false, true, false, true};
     analysis.multipliers[3] = analysis.multipliers[5] = 10;
     document.setStructureAnalysis(analysis);
-    document.reset(L"Short\nprintable continuation\n\n123 note\n\n 12345678X9 quite a long line with many words here in total\n\nabcdefghij1");
+    document.reset(L"Short\nprintable continuation\n\n123 note\n\n 12345678X9 a long line with many words here in total and several more separate words added afterwards\n\nabcdefghij1");
     const auto& scores = document.structure().scores;
     require(scores.size() == 4 && scores[0].weight == 0 && scores[1].weight == 20 &&
         scores[2].weight == 10 && scores[3].weight == 10,
         "Short applies only to one logical line and a digit must be in the first ten characters");
+
+    require(StructureAnalysis{}.shortWords == 15, "The default short-paragraph limit is fifteen words");
+    document.reset(L"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen\n\n"
+        L"one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen");
+    require(document.structure().scores[0].weight == 10 && document.structure().scores[1].weight == 0,
+        "Only paragraphs of at most fifteen words earn the short-line score");
 
     document.reset(L"A\n\n\nB\n\nC");
     const auto step = [&](std::size_t paragraph, int direction, std::wstring_view expected) {

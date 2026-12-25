@@ -54,6 +54,9 @@ const std::array<Command, actionCount> commands{{
     {L"RewrapAll", L"Rewrap all paragraphs", {}, false},
     {L"NewWindow", L"Open new window", {}, false},
     {L"Revert", L"Revert to last save", {}, false},
+    {L"Find", L"Find/Replace", {control, 'F'}, true},
+    {L"Replace", L"Replace", {control, 'H'}, true},
+    {L"InsertSymbol", L"Insert symbol", {}, true},
 }};
 
 namespace {
@@ -344,6 +347,25 @@ Settings Settings::load(const std::filesystem::path& path) {
             value == L"Always" ? CountVisibility::always : CountVisibility::selection;
         else if (name == L"DragCollapsePercent")
             settings.workflow.dragCollapsePercent = static_cast<int>(std::clamp(std::wcstol(value.c_str(), nullptr, 10), 1L, 100L));
+        else if (name == L"ToolbarPosition")
+            settings.toolbar.position = value == L"WorkspaceEdge" ? ToolbarPosition::workspaceEdge : ToolbarPosition::followWrapping;
+        else if (name == L"ToolbarOrder" || name == L"HiddenTools") {
+            std::wistringstream tokens(value);
+            std::array<bool, toolCount> seen{};
+            std::size_t next = 0;
+            for (std::wstring token; std::getline(tokens, token, L',');) {
+                const auto item = std::find(toolKeys.begin(), toolKeys.end(), trim(token));
+                if (item == toolKeys.end()) continue;
+                const auto n = static_cast<std::size_t>(item - toolKeys.begin());
+                if (seen[n]) continue;
+                seen[n] = true;
+                if (name == L"ToolbarOrder") settings.toolbar.order[next++] = static_cast<Tool>(n);
+                else settings.toolbar.visible[n] = false;
+            }
+            if (name == L"ToolbarOrder")
+                for (std::size_t n = 0; n < toolCount; ++n)
+                    if (!seen[n]) settings.toolbar.order[next++] = static_cast<Tool>(n);
+        }
         else if (name == L"AnalysisPreset") {
             std::wistringstream data(value);
             if (!value.empty() && value.front() == L'"') data >> std::quoted(settings.analysisPreset);
@@ -410,6 +432,9 @@ Settings Settings::load(const std::filesystem::path& path) {
         }
     }
     StructureAnalysis formerBalanced;
+    formerBalanced.shortWords = 10;
+    if (settings.analysisPreset == L"Balanced" && settings.analysis == formerBalanced)
+        settings.analysis = {};
     formerBalanced.blankCaps.fill(30);
     if (settings.analysisPreset == L"Balanced" && settings.analysis == formerBalanced)
         settings.analysis = {};
@@ -457,6 +482,22 @@ bool Settings::save(const std::filesystem::path& path) const {
     }
     if (hierarchyScore == CountVisibility::hidden) changes += L"HierarchyScore=Off\r\n";
     else if (hierarchyScore == CountVisibility::always) changes += L"HierarchyScore=Always\r\n";
+    if (toolbar.position == ToolbarPosition::workspaceEdge) changes += L"ToolbarPosition=WorkspaceEdge\r\n";
+    if (toolbar.order != ToolbarSettings{}.order) {
+        changes += L"ToolbarOrder=";
+        for (const auto tool : toolbar.order) {
+            if (tool != toolbar.order.front()) changes += L',';
+            changes += toolKeys[index(tool)];
+        }
+        changes += L"\r\n";
+    }
+    std::wstring hiddenTools;
+    for (std::size_t n = 0; n < toolCount; ++n) {
+        if (toolbar.visible[n]) continue;
+        if (!hiddenTools.empty()) hiddenTools += L',';
+        hiddenTools += toolKeys[n];
+    }
+    if (!hiddenTools.empty()) changes += L"HiddenTools=" + hiddenTools + L"\r\n";
     if (!workflow.combinePartial) changes += L"CombinePartialParagraphs=Off\r\n";
     if (!workflow.mergeHyphenatedBreaks) changes += L"MergeHyphenatedBreaks=Off\r\n";
     if (!workflow.selectParentOnDoubleClick) changes += L"SelectParentOnDoubleClick=Off\r\n";

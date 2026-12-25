@@ -40,7 +40,7 @@ struct StructureAnalysis {
     std::array<bool, structureFactorCount> enabled{true, true, true, true, true, true, true};
     std::array<int, structureFactorCount> multipliers{10, -10, 7, 7, 10, 7, 3}; // Tenths of a point.
     unsigned uppercasePercent{66};
-    unsigned shortWords{10};
+    unsigned shortWords{15};
     unsigned numberCharacters{10};
     unsigned firstBonus{3};
     unsigned orderSize{1};

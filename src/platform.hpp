@@ -15,7 +15,7 @@ enum class Action {
     newFile, open, save, saveAs, print, pdf,
     undo, redo, cut, copy, paste, pasteInline, pastePlace, selectAll, erase, indent, outdent, properties,
     view, structure, moveUp, moveDown,
-    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, eraseCells, liquifyParagraphs, rewrapAll, newWindow, revert, count
+    emDash, enDash, nbsp, settings, close, liquify, liquifyAll, bakeWrapping, bakeAll, cutPlace, eraseCells, liquifyParagraphs, rewrapAll, newWindow, revert, find, replaceMatches, insertSymbol, count
 };
 
 struct Chord {
@@ -78,6 +78,28 @@ struct AnalysisPreset {
     bool operator==(const AnalysisPreset&) const = default;
 };
 
+enum class Tool : std::size_t { find, symbols, count };
+inline constexpr auto toolCount = static_cast<std::size_t>(Tool::count);
+inline constexpr std::size_t index(Tool tool) { return static_cast<std::size_t>(tool); }
+inline constexpr std::array toolNames{L"Find/Replace", L"Insert symbol"};
+inline constexpr std::array toolKeys{L"FindReplace", L"InsertSymbol"};
+static_assert(toolNames.size() == toolCount && toolKeys.size() == toolCount);
+
+enum class ToolbarPosition { followWrapping, workspaceEdge };
+struct ToolbarSettings {
+    ToolbarPosition position{ToolbarPosition::followWrapping};
+    std::array<Tool, toolCount> order = [] {
+        std::array<Tool, toolCount> result{};
+        for (std::size_t n = 0; n < result.size(); ++n) result[n] = static_cast<Tool>(n);
+        return result;
+    }();
+    std::array<bool, toolCount> visible = [] {
+        std::array<bool, toolCount> result{};
+        result.fill(true);
+        return result;
+    }();
+};
+
 enum class SoftBreakSpace { nonBreaking, zeroWidth, regular };
 
 struct Settings {
@@ -114,6 +136,7 @@ struct Settings {
     std::vector<AnalysisPreset> analysisPresets;
     std::wstring analysisPreset{L"Balanced"};
     WorkflowSettings workflow;
+    ToolbarSettings toolbar;
     std::array<Chord, actionCount> keys{};
     Settings();
     static Settings load(const std::filesystem::path& path);

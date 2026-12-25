@@ -577,6 +577,7 @@ void Editor::openMenu() {
     add(Action::pasteInline, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::pastePlace, IsClipboardFormatAvailable(CF_UNICODETEXT));
     add(Action::selectAll);
+    add(Action::find);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::view);
     add(Action::structure);
@@ -585,6 +586,7 @@ void Editor::openMenu() {
         addMenuItem(tools, menuBase + static_cast<UINT>(action), commands[index(action)].label,
             !document_.text().empty());
     }
+    addMenuItem(tools, menuBase + static_cast<UINT>(Action::insertSymbol), toolNames[index(Tool::symbols)]);
     addMenuItem(menu, toolsSubmenu, L"Tools", true, false, tools);
     add(Action::settings);
     add(Action::close);
@@ -623,6 +625,7 @@ void Editor::openWorkspaceMenu(POINT point) {
     add(Action::erase, hasSelection());
     add(Action::eraseCells, hasSelection());
     add(Action::selectAll);
+    add(Action::find);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::indent);
     add(Action::outdent);
@@ -636,6 +639,7 @@ void Editor::openWorkspaceMenu(POINT point) {
     addMenuItem(signs, signsSelection, L"Selected text only", true, settings_.formattingSigns == CountVisibility::selection);
     addMenuItem(signs, signsAlways, L"Always", true, settings_.formattingSigns == CountVisibility::always);
     addMenuItem(menu, signsMenu, L"Formatting signs", true, false, signs);
+    add(Action::insertSymbol);
     if (!settings_.paged) addMenuItem(menu, wrapToggle, L"Enable line wrapping", true, settings_.wrap);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::properties, !path_.empty());
@@ -695,9 +699,7 @@ void Editor::applyWrapCommand(UINT command) {
                 const auto offset = MulDiv(canvasWidth_ - previousEdge, 96, dpi_);
                 settings_.wrapSnapOffset = offset > settings_.wrapPadding ? offset : 0;
             } else {
-                const auto textWidth = paperWidth - 2 * paperMargin;
-                const auto advance = wrapCell();
-                settings_.wrapColumns = std::max(1, static_cast<int>(std::lround(static_cast<double>(textWidth) / advance)));
+                settings_.wrapColumns = 0;
             }
         }
         settings_.wrapSnap = mode;

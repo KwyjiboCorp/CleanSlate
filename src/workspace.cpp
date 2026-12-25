@@ -36,6 +36,8 @@ void Editor::layout() {
         if (uiFont_) DeleteObject(uiFont_);
         uiFont_ = CreateFontW(-scale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        if (symbolPreviewFont_) DeleteObject(symbolPreviewFont_);
+        symbolPreviewFont_ = editorFont(std::max(1, scale(25)));
         uiDpi_ = dpi_;
     }
 
@@ -122,6 +124,7 @@ void Editor::layoutViewport() {
     }
     viewportScroll_.x = std::clamp<LONG>(viewportScroll_.x, 0, scrollbar(true).limit);
     viewportScroll_.y = std::clamp<LONG>(viewportScroll_.y, 0, scrollbar(false).limit);
+    refreshToolbar();
 }
 
 void Editor::configureEdit() {
@@ -744,6 +747,8 @@ bool Editor::selectParagraphOnThirdClick(POINT point) {
 LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     if (busy() && (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK ||
         message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK || message == WM_RBUTTONUP)) return 0;
+    LRESULT toolResult{};
+    if (toolInputMessage(message, wParam, lParam, toolResult)) return toolResult;
     switch (message) {
     case WM_PAINT: renderWorkspace(); return 0;
     case WM_ERASEBKGND: return 1;
@@ -762,6 +767,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         finishHandleClick(true);
         cancelPlacementClipboard();
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (!placement_ && toolbarPress(point)) return 0;
         if (placementPress(point)) return 0;
         if (const auto fold = foldMarkerAt(point)) {
             toggleFoldAt(*fold);
@@ -804,6 +810,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     }
     case WM_LBUTTONDBLCLK: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (!placement_ && toolHit(point).part != ToolPart::none) return 0;
         if (placementPress(point)) return 0;
         const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
         const auto handle = handleAt(point);
@@ -851,6 +858,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_MBUTTONDBLCLK: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (autoscroll_) endAutoscroll();
+        else if (!drag_ && toolHit(point).part != ToolPart::none) return 0;
         else if (!drag_ && !placement_ && !textDrag_ && !mouseSelection_ && !rectangleGrab_ &&
                  !marginGrab_ && !wrapGrab_ && !scrollGrab_) {
             if (const auto handle = handleAt(point)) {
@@ -865,7 +873,8 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_MOUSEMOVE: {
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (placement_ && placement_->grab) placementDrag(point);
+        if (symbolScrollGrab_) scrollSymbolsToPointer(point);
+        else if (placement_ && placement_->grab) placementDrag(point);
         else if (wrapGrab_) moveWrapGrip(point);
         else if (marginGrab_) {
             const auto anchor = visibleCaretY();
@@ -895,6 +904,11 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         repaintHandles();
         return 0;
     case WM_LBUTTONUP:
+        if (symbolScrollGrab_) {
+            symbolScrollGrab_ = false;
+            ReleaseCapture();
+            return 0;
+        }
         if (placementRelease({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) return 0;
         if (wrapGrab_) {
             moveWrapGrip({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
@@ -938,6 +952,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 if (placementContains(point)) openPlacementMenu(point);
                 else finishPlacement(false);
             } else {
+                if (toolHit(point).part != ToolPart::none) return 0;
                 const auto wrap = wrapGrip();
                 if (PtInRect(&wrap, point)) openWrapMenu(point);
                 else if (handleAt(point)) openFoldMenu(point);
@@ -947,6 +962,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
+        symbolScrollGrab_ = false;
         endAutoscroll();
         if (placement_) {
             placement_->grab.reset();
@@ -982,7 +998,13 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 return TRUE;
             }
             if ((drag_ && drag_->moved) || autoscroll_) {
-                SetCursor(drag_ ? grabbingCursor_ : LoadCursorW(nullptr, IDC_SIZEALL));
+                SetCursor(autoscroll_ ? autoscrollCursor(point) : grabbingCursor_);
+                return TRUE;
+            }
+            const auto tool = toolHit(point);
+            if (tool.part != ToolPart::none && !marginGrab_ && !wrapGrab_) {
+                const bool field = tool.part == ToolPart::query || tool.part == ToolPart::replacement || tool.part == ToolPart::filterField;
+                SetCursor(LoadCursorW(nullptr, field ? IDC_IBEAM : tool.part == ToolPart::panel ? IDC_ARROW : IDC_HAND));
                 return TRUE;
             }
             const auto wrap = wrapGrip();
@@ -1560,6 +1582,7 @@ void Editor::renderWorkspace() {
     drawTextDrop(dc);
     drawPlacement(dc);
     drawDrag(dc, true);
+    if (!placement_) drawToolbar(dc);
     drawAutoscroll(dc);
 }
 

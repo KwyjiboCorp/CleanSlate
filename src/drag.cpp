@@ -373,7 +373,7 @@ void Editor::dragTo(POINT point) {
     if (!drag.moved) startDragAnimation();
 
     const auto scroll = scrollPosition();
-    SetCursor(grabbingCursor_);
+    SetCursor(autoscroll_ ? autoscrollCursor(point) : grabbingCursor_);
     if (drag.targets.empty()) {
         drag.pendingDestination = std::numeric_limits<std::size_t>::max();
         return;

@@ -3,10 +3,12 @@
 
 IDI_CLEANSLATE ICON "CleanSlate.ico"
 IDC_GRABBING_CURSOR CURSOR "Grabbing.cur"
+IDR_UNICODE_NAMES RCDATA "UnicodeNames.bin"
+IDR_UNICODE_LICENSE RCDATA "Unicode-LICENSE.txt"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,7,0
-PRODUCTVERSION 0,6,7,0
+FILEVERSION 0,6,8,0
+PRODUCTVERSION 0,6,8,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -16,11 +18,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.7"
+            VALUE "FileVersion", "0.6.8"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.7"
+            VALUE "ProductVersion", "0.6.8"
         END
     END
     BLOCK "VarFileInfo"
@@ -70,7 +72,7 @@ BEGIN
     LTEXT "Checked always, shaded selection only", -1, 15, 344, 163, 11
     GROUPBOX "Keyboard shortcuts", -1, 197, 7, 190, 262
     LTEXT "Use Ctrl, Alt, and Shift. Leave a field blank to disable its shortcut.", -1, 205, 20, 174, 24
-    PUSHBUTTON "Reset shortcuts", IDC_RESET_KEYS, 205, 247, 74, 14
+    PUSHBUTTON "Reset shortcuts", IDC_RESET_KEYS, 205, 248, 74, 14
     GROUPBOX "Busy pointer", -1, 197, 271, 190, 53
     LTEXT "Symbol size (px)", -1, 205, 282, 64, 12
     EDITTEXT IDC_BUSY_SIZE, 277, 279, 31, 13, ES_NUMBER | WS_TABSTOP
@@ -132,6 +134,11 @@ BEGIN
     AUTO3STATE "Formatting signs (shaded for selection)", IDC_FORMATTING_SIGNS, 16, 340, 173, 12
     AUTOCHECKBOX "Show page breaks in Plain view", IDC_PLAIN_PAGE_BREAKS, 193, 252, 171, 12
     AUTOCHECKBOX "Display hidden sections as a block", IDC_HIDDEN_BLOCK, 193, 269, 171, 12
+    LTEXT "Toolbar position", IDC_TOOLBAR_LABEL, 16, 20, 91, 13
+    COMBOBOX IDC_TOOLBAR_POSITION, 113, 17, 179, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+    LISTBOX IDC_TOOLBAR_LIST, 16, 45, 362, 167, LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Drag the handles to reorder. Click a check box to show or hide its tool.", IDC_TOOLBAR_NOTE, 16, 220, 362, 17
+    GROUPBOX "Tool shortcuts", IDC_TOOLBAR_SHORTCUTS, 16, 246, 362, 74
     DEFPUSHBUTTON "Save", IDOK, 278, 352, 51, 14
     PUSHBUTTON "Cancel", IDCANCEL, 335, 352, 51, 14
 END

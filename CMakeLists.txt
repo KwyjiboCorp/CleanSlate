@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CleanSlate VERSION 0.6.7 LANGUAGES CXX)
+project(CleanSlate VERSION 0.6.8 LANGUAGES CXX)
 
 include(CTest)
 
@@ -23,9 +23,12 @@ if(WIN32)
         src/platform.cpp
         src/printing.cpp
         src/operations.cpp
+        src/toolbar.cpp
+        src/toolsearch.cpp
+        src/symbols.cpp
         resources/CleanSlate.rc
     )
-    target_link_libraries(CleanSlate PRIVATE cleanslate_document advapi32 comctl32 comdlg32 dwmapi gdi32 imm32 msimg32 ole32 shell32 user32 uuid winspool)
+    target_link_libraries(CleanSlate PRIVATE cleanslate_document advapi32 comctl32 comdlg32 dwmapi dwrite gdi32 imm32 msimg32 ole32 shell32 user32 uuid winspool)
     target_include_directories(CleanSlate PRIVATE resources)
     target_compile_definitions(CleanSlate PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     set_target_properties(CleanSlate PROPERTIES CXX_EXTENSIONS OFF)
