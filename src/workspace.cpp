@@ -74,7 +74,6 @@ void Editor::layoutWorkspace() {
     GetClientRect(workspace_, &rect);
     const bool resizing = workspaceWidth_ != rect.right || workspaceHeight_ != rect.bottom;
     const auto anchor = resizing ? visibleCaretY() : std::nullopt;
-    if (workspaceWidth_ != rect.right) zoomWrapColumns_.reset();
     workspaceWidth_ = rect.right;
     workspaceHeight_ = rect.bottom;
     pageScale_ = (dpi_ / 96.0) * settings_.zoom / 100.0;
@@ -110,6 +109,7 @@ void Editor::layoutViewport() {
                 refreshProjection();
             }
         }
+        if (!settings_.paged && settings_.wrap) plain_.width = plainWrapWidth();
         if (placement_) {
             updatePlacementLayout();
             if (settings_.paged) placement_->spread = arrangePages(placement_->pages, canvasWidth_);
@@ -137,10 +137,12 @@ int Editor::marginOffset() const {
     return std::max(scale(sectionGutterWidth), MulDiv(canvasWidth_, margin, 1000));
 }
 
+int Editor::plainTextOrigin() const { return marginOffset() + scale(gutterWidth + 10); }
+
 int Editor::plainTop() const { return canvasTop() + scale(textPadding); }
 
 RECT Editor::plainBody() const {
-    return {marginOffset() + scale(gutterWidth + 10) - viewportScroll_.x,
+    return {plainTextOrigin() - viewportScroll_.x,
         plainTop() - viewportScroll_.y, canvasWidth_ - scale(16), workspaceHeight_};
 }
 
@@ -966,6 +968,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
         symbolScrollGrab_ = false;
+        if (symbolPress_ && symbolPress_->preview) repaintGutter();
         symbolPress_.reset();
         if (toolbarGrab_) {
             toolbarGrab_.reset();

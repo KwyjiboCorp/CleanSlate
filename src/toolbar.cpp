@@ -67,9 +67,8 @@ Editor::ToolLayout Editor::toolbarLayout() const {
 
     const bool findOpen = tools_[index(Tool::find)].open;
     const bool symbolsOpen = tools_[index(Tool::symbols)].open;
-    const auto header = settings_.toolbar.headers ? 30 : 0;
-    const auto findHeight = (replaceExpanded_ ? 184 : 113) + header;
-    const auto minHeight = std::max(findOpen ? findHeight : 0, symbolsOpen ? 157 + header : 0);
+    const auto findHeight = replaceExpanded_ ? 184 : 113;
+    const auto minHeight = std::max(findOpen ? findHeight : 0, symbolsOpen ? 157 : 0);
     // Keep controls usable at distant workspace zooms and fit them in a short window.
     const auto minimumScale = dpi_ / 96.0 * 0.65;
     const auto heightScale = static_cast<double>(height) / std::max(1, minHeight);
@@ -77,13 +76,13 @@ Editor::ToolLayout Editor::toolbarLayout() const {
     const auto u = [&](int size) { return result.unit(size); };
     const auto desiredWidth = u(310);
     const bool preferRight = rightSpace >= desiredWidth || rightSpace > leftSpace;
-    const bool sideBySide = findOpen && symbolsOpen && height < u(findHeight + 177 + header) + gap;
+    const bool sideBySide = findOpen && symbolsOpen && height < u(findHeight + 177) + gap;
     const bool split = sideBySide && std::min(leftSpace, rightSpace) >= u(146) &&
         std::max(leftSpace, rightSpace) < 2 * u(184) + gap;
     const auto preferredSpace = preferRight ? rightSpace : leftSpace;
     const auto sharedWidth = std::min(desiredWidth, sideBySide && !split ? (preferredSpace - gap) / 2 : preferredSpace);
     const auto findPixels = u(findHeight);
-    const auto symbolPixels = std::min(u(342 + header),
+    const auto symbolPixels = std::min(u(342),
         height - (findOpen && !sideBySide ? findPixels + gap : 0));
 
     auto remaining = (findOpen ? findPixels : 0) + (symbolsOpen ? symbolPixels : 0) +
@@ -126,11 +125,10 @@ Editor::ToolLayout Editor::toolbarLayout() const {
         const auto panel = result.panels[index(tool)];
         if (IsRectEmpty(&panel)) continue;
         const auto l = panel.left + u(12), r = panel.right - u(12);
-        const auto top = panel.top + u(12 + header);
+        const auto top = panel.top + u(12);
         const auto footer = tool == Tool::find ? top + u(70) : panel.bottom - u(26);
-        const auto action = settings_.toolbar.headers ? panel.top + u(6) : footer;
-        place(tool, ToolPart::pin, {r - u(42), action, r - u(23), action + u(19)});
-        place(tool, ToolPart::retract, {r - u(18), action, r, action + u(19)});
+        place(tool, ToolPart::pin, {r - u(42), footer, r - u(23), footer + u(19)});
+        place(tool, ToolPart::retract, {r - u(18), footer, r, footer + u(19)});
         if (tool == Tool::find) {
             auto& query = result.fields[static_cast<std::size_t>(ToolField::query)];
             query = {l, top, r, top + u(26)};
@@ -139,7 +137,7 @@ Editor::ToolLayout Editor::toolbarLayout() const {
             row(tool, {l, top + u(36), caseLeft - u(7), top + u(61)},
                 {ToolPart::previous, ToolPart::all, ToolPart::next});
             place(tool, ToolPart::matchCase, {caseLeft, top + u(36), r, top + u(61)});
-            const auto arrowRight = settings_.toolbar.headers ? r : r - u(48);
+            const auto arrowRight = r - u(48);
             place(tool, ToolPart::expandReplace, {arrowRight - u(24), footer, arrowRight, footer + u(19)});
             result.findStatus = {l, footer, arrowRight - u(30), footer + u(19)};
             if (replaceExpanded_) {
@@ -157,7 +155,7 @@ Editor::ToolLayout Editor::toolbarLayout() const {
             filter = {text, top + u(30), r - u(22), top + u(55)};
             place(tool, ToolPart::filterField, filter);
             place(tool, ToolPart::clearFilter, {r - u(22), top + u(30), r, top + u(55)});
-            const auto gridBottom = settings_.toolbar.headers ? panel.bottom - u(10) : footer - u(5);
+            const auto gridBottom = footer - u(5);
             place(tool, ToolPart::grid, {l, top + u(67), r - u(10), gridBottom});
             place(tool, ToolPart::gridScroll, {r - u(6), top + u(67), r, gridBottom});
         }
@@ -472,6 +470,7 @@ bool Editor::toolbarMove(POINT point) {
             const auto item = symbolPress_->item;
             symbolPress_.reset();
             if (GetCapture() == workspace_) ReleaseCapture();
+            repaintGutter();
             dragSymbol(item);
         }
         return true;
@@ -492,7 +491,10 @@ bool Editor::toolbarRelease(POINT point) {
     symbolPress_.reset();
     if (GetCapture() == workspace_) ReleaseCapture();
     const auto hit = toolHit(point);
-    if (press.preview && hit.part == ToolPart::symbolPreview) insertSymbol(press.item);
+    if (press.preview) {
+        repaintGutter();
+        if (hit.part == ToolPart::symbolPreview) insertSymbol(press.item);
+    }
     return true;
 }
 
@@ -531,7 +533,7 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
                     x + d(col * 3 + 1), y + d(row * 4 + 1)}, ink);
         return;
     }
-    const auto pen = CreatePen(PS_SOLID, std::max(1L, d(part == ToolPart::button ? 2 : 1)), ink);
+    const auto pen = CreatePen(PS_SOLID, std::max(1L, d(1)), ink);
     const auto oldPen = SelectObject(dc, pen);
     const auto oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     const auto line = [&](int a, int b, int c, int e) {
@@ -542,12 +544,14 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
         Ellipse(dc, x + d(-6), y + d(-6), x + d(4), y + d(4));
         line(2, 2, 7, 7);
     } else if (part == ToolPart::button) {
-        constexpr POINT omega[]{{-7, 5}, {-3, 5}, {-3, 3}, {-6, 0}, {-6, -2}, {-4, -5}, {-1, -6},
-            {1, -6}, {4, -5}, {6, -2}, {6, 0}, {3, 3}, {3, 5}, {7, 5}};
+        constexpr POINT omega[]{{-4, 5}, {-3, 5}, {-4, 3}, {-5, 2}, {-9, -3}, {-5, -8}, {0, -8},
+            {5, -8}, {9, -3}, {5, 2}, {4, 3}, {3, 5}, {4, 5}};
         POINT shape[std::size(omega)]{};
         for (std::size_t n = 0; n < std::size(omega); ++n)
-            shape[n] = {x + d(omega[n].x), y + d(omega[n].y)};
-        Polyline(dc, shape, static_cast<int>(std::size(shape)));
+            shape[n] = {x + d(omega[n].x), y + d(omega[n].y + 1)};
+        PolyBezier(dc, shape, static_cast<DWORD>(std::size(shape)));
+        line(-7, 6, -3, 6);
+        line(4, 6, 8, 6);
     } else if (part == ToolPart::pin) {
         line(-3, -4, 4, -4);
         line(-2, -4, -2, 0);
@@ -619,7 +623,13 @@ void Editor::drawToolbar(HDC dc) {
         const auto open = tools_[index(tool)].open && !IsRectEmpty(&panel);
         const bool hot = PtInRect(&rect, pointer);
         draw(rect, open ? panelFade(tool, panel, pointer) : proximity(rect, pointer, radius), [&](HDC surface) {
-            drawToolGlyph(surface, rect, ToolPart::button, tool, hot || open ? colors.accent : colors.muted);
+            if (hot || open) {
+                const auto active = RGB((GetRValue(colors.canvas) + GetRValue(colors.line)) / 2,
+                    (GetGValue(colors.canvas) + GetGValue(colors.line)) / 2,
+                    (GetBValue(colors.canvas) + GetBValue(colors.line)) / 2);
+                roundRect(surface, inset(rect, scale(1)), scale(7), hot ? colors.hover : active);
+            }
+            drawToolGlyph(surface, rect, ToolPart::button, tool, hot ? colors.accent : colors.muted);
         });
     }
 }
@@ -632,10 +642,6 @@ void Editor::drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT po
         const auto brush = CreateSolidBrush(colors.line);
         FrameRect(dc, &rect, brush);
         DeleteObject(brush);
-    }
-    if (settings_.toolbar.headers) {
-        label(dc, toolNames[index(tool)], {rect.left + u(12), rect.top + u(3), rect.right - u(58), rect.top + u(28)}, colors.ink);
-        stroke(dc, colors.line, rect.left + u(12), rect.top + u(30), rect.right - u(12), rect.top + u(30));
     }
     const auto button = [&](ToolPart part, std::wstring_view caption = {}, bool enabled = false) {
         const auto box = toolControl(layout, tool, part);

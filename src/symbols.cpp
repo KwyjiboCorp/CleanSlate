@@ -248,7 +248,10 @@ void Editor::drawSymbolGrid(HDC dc, const ToolLayout& layout, POINT pointer) {
         roundRect(dc, bottom, u(6), colors.line);
         auto cap = key;
         cap.bottom -= u(3);
-        roundRect(dc, cap, u(6), PtInRect(&cap, pointer) ? colors.selection : colors.canvas);
+        const bool hot = PtInRect(&key, pointer);
+        const bool pressed = hot && symbolPress_ && symbolPress_->preview;
+        if (pressed) OffsetRect(&cap, 0, u(2));
+        roundRect(dc, cap, u(6), pressed ? colors.hover : hot ? colors.selection : colors.canvas);
         if (symbolPreview_) glyph(*symbolPreview_, cap, symbolPreviewFont_, colors.ink);
     }
     const auto describe = symbolPreview_ ? symbolPreview_ : hovered;

@@ -89,8 +89,7 @@ enum class ToolbarPosition { followWrapping, workspaceEdge };
 struct ToolbarSettings {
     ToolbarPosition position{ToolbarPosition::followWrapping};
     int offset{};
-    bool outlined{};
-    bool headers{};
+    bool outlined{true};
     std::array<Tool, toolCount> order = [] {
         std::array<Tool, toolCount> result{};
         for (std::size_t n = 0; n < result.size(); ++n) result[n] = static_cast<Tool>(n);

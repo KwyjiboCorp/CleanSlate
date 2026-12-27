@@ -162,7 +162,6 @@ private:
         ULONGLONG time;
     };
     std::optional<DoubleClick> paragraphDoubleClick_;
-    std::optional<int> zoomWrapColumns_;
     Offset editedCountRevision_{}, editedCount_{};
     bool wrapGrab_{};
     bool wrapGrabSnapped_{};
@@ -487,6 +486,7 @@ private:
     std::vector<int> textPositions(std::wstring_view line, HDC target = nullptr) const;
     std::vector<int> textPositions(std::wstring_view line, HDC target, double zoom) const;
     int marginOffset() const;
+    int plainTextOrigin() const;
     int plainTop() const;
     RECT plainBody() const;
     std::size_t plainLineAt(Offset display) const;
@@ -496,6 +496,7 @@ private:
     int wrapCell() const;
     int wrapColumns() const;
     int storedWrapColumns() const;
+    int storedWrapWidth() const;
     int plainWrapWidth() const;
     int wrapGuideEdge() const;
     int wrapTextEdge() const;
@@ -721,6 +722,7 @@ private:
     void setCleanMode(bool enabled);
     void refreshChrome();
     void toggleMaximize();
+    void fitMaximizedWindow(bool raise = false);
 
     void reset(std::wstring text = {}, std::filesystem::path file = {}, TextFormat format = {}, std::vector<Page> printed = {});
     void openFile(const std::filesystem::path& file);

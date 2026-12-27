@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CleanSlate VERSION 0.6.9 LANGUAGES CXX)
+project(CleanSlate VERSION 0.6.10 LANGUAGES CXX)
 
 include(CTest)
 
@@ -12,6 +12,7 @@ if(WIN32)
     enable_language(RC)
     add_executable(CleanSlate WIN32
         src/editor.cpp
+        src/settings.cpp
         src/workspace.cpp
         src/pageview.cpp
         src/scroll.cpp

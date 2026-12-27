@@ -1,5 +1,7 @@
 #include "editor.hpp"
 
+#include <shellapi.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -287,7 +289,6 @@ void Editor::changeZoom(int zoom, bool persist, std::optional<POINT>) {
     const auto page = settings_.paged ? std::optional{activePage_} : std::nullopt;
     const auto virtualPosition = virtualCaret_;
     const auto anchor = virtualPosition ? gridScreen(*virtualPosition) : caretAt(source, page);
-    if (!settings_.paged && settings_.wrap) zoomWrapColumns_ = wrapColumns();
     settings_.zoom = zoom;
     verticalGoal_.reset();
     layoutWorkspace();
@@ -690,7 +691,6 @@ void Editor::applyWrapCommand(UINT command) {
     const bool leavingPageWidth = settings_.wrapSnap == WrapSnap::pageWidth &&
         command >= wrapAdjust && command < wrapPageWidth;
     const auto previousEdge = wrapGuideEdge();
-    zoomWrapColumns_.reset();
     if (command == wrapToggle) settings_.wrap = !settings_.wrap;
     else {
         const auto mode = static_cast<WrapSnap>(command - wrapAdjust);
@@ -1097,20 +1097,52 @@ void Editor::animateRoll() {
     RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_NOERASE);
 }
 
+void Editor::fitMaximizedWindow(bool raise) {
+    const auto monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    auto bounds = info.rcMonitor;
+    // Leave the shell's activation strip outside this borderless window.
+    constexpr LONG revealPixels = 2;
+    const bool primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    APPBARDATA primaryBar{};
+    primaryBar.cbSize = sizeof(primaryBar);
+    const bool primaryAutoHide = primary && (SHAppBarMessage(ABM_GETSTATE, &primaryBar) & ABS_AUTOHIDE) &&
+        SHAppBarMessage(ABM_GETTASKBARPOS, &primaryBar);
+    for (const UINT edge : {ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM}) {
+        APPBARDATA bar{};
+        bar.cbSize = sizeof(bar);
+        bar.uEdge = edge;
+        bar.rc = info.rcMonitor;
+        const bool autohide = SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &bar) ||
+            (primary && SHAppBarMessage(ABM_GETAUTOHIDEBAR, &bar)) ||
+            (primaryAutoHide && primaryBar.uEdge == edge);
+        if (!autohide) continue;
+        switch (edge) {
+        case ABE_LEFT: bounds.left += revealPixels; break;
+        case ABE_TOP: bounds.top += revealPixels; break;
+        case ABE_RIGHT: bounds.right -= revealPixels; break;
+        case ABE_BOTTOM: bounds.bottom -= revealPixels; break;
+        }
+    }
+    RECT current{};
+    GetWindowRect(window_, &current);
+    if (raise || !EqualRect(&bounds, &current))
+        SetWindowPos(window_, settings_.pin ? HWND_TOPMOST : HWND_TOP, bounds.left, bounds.top,
+            bounds.right - bounds.left, bounds.bottom - bounds.top,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | (raise ? 0 : SWP_NOZORDER));
+}
+
 void Editor::toggleMaximize() {
     if (rolled_ || rollStarted_) return;
     changingWindowMode_ = true;
     if (!maximized_) {
         savedWindow_.length = sizeof(savedWindow_);
         GetWindowPlacement(window_, &savedWindow_);
-        MONITORINFO monitor{};
-        monitor.cbSize = sizeof(monitor);
-        GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor);
-        const auto& rect = monitor.rcMonitor;
         maximized_ = true;
         if (settings_.cleanOnMaximize) setCleanMode(true);
-        SetWindowPos(window_, settings_.pin ? HWND_TOPMOST : HWND_TOP,
-            rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
+        fitMaximizedWindow(true);
     } else {
         maximized_ = false;
         if (settings_.cleanOnMaximize && !settings_.defaultClean) setCleanMode(false);
