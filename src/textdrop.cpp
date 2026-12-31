@@ -305,7 +305,7 @@ void Editor::moveTextDrag(POINT point) {
         SetTimer(window_, textDragTimer, 30, nullptr);
     }
     const bool valid = previewTextDrop(point, drag.ranges, drag.copy);
-    SetCursor(LoadCursorW(nullptr, valid ? IDC_ARROW : IDC_NO));
+    SetCursor(valid ? grabbingCursor_ : LoadCursorW(nullptr, IDC_NO));
 }
 
 void Editor::finishTextDrag(POINT point, bool drop) {

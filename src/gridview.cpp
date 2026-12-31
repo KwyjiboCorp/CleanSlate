@@ -491,7 +491,7 @@ bool Editor::writeGridClipboard(const GridCopy& selected, bool requireGrid) {
     return !requireGrid;
 }
 
-void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds, std::optional<HistoryView> before) {
+void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds, std::optional<HistoryView> before, bool showCaret) {
     document_.rememberView(before ? std::move(*before) : historyView());
     typing_ = false;
     selectionBackward_ = false;
@@ -505,13 +505,56 @@ void Editor::applyGridEdit(Snapshot snapshot, bool remapFolds, std::optional<His
         shiftFolds(change.replaced, change.inserted.size());
     }
     document_.apply(std::move(snapshot));
-    synchronize();
+    synchronize(showCaret);
     updateTitle();
 }
 
-void Editor::replaceSelected(std::wstring_view inserted) {
+Range Editor::preserveInlineTab(Range range, std::wstring_view inserted) const {
+    const auto& text = document_.text();
+    if (!settings_.preserveInlineTabs || virtualCaret_ || range.end >= text.size() ||
+        text[range.end] != L'\t' || inserted.empty() ||
+        inserted.find_first_of(L"\t\n\f") != inserted.npos) return range;
+    const auto line = document_.lines()[document_.lineAt(range.start).line];
+    if (range.end > line.end) return range;
+    auto start = line.start;
+    const auto row = gridRow(gridAt(range.start).line).text;
+    const auto apparentStart = projection_.toSource(row.start);
+    if (apparentStart >= line.start && apparentStart <= range.start) start = apparentStart;
+    const auto before = gridColumns(segment(text, {start, range.end}));
+    const auto after = gridColumns(segment(text, {start, range.start})) + gridColumns(inserted);
+    if (after == nextColumn(L'\t', before)) ++range.end;
+    return range;
+}
+
+void Editor::typeText(std::wstring_view inserted, bool consecutive) {
     if (selectedRanges_.empty()) {
-        replace(document_.selection(), inserted);
+        const auto range = preserveInlineTab(overtypeSpan(document_.selection(), inserted), inserted);
+        replace(range, inserted, consecutive, activePage_);
+    } else replaceSelected(inserted, TextEntry::typed);
+}
+
+void Editor::insertLineBreak(bool soft) {
+    constexpr std::wstring_view softBreaks[] = {L"\n\u00a0", L"\n\u200b", L"\n "};
+    replaceSelected(soft ? softBreaks[static_cast<std::size_t>(settings_.softBreakSpace)] : L"\n", TextEntry::newline);
+}
+
+void Editor::replaceSelected(std::wstring_view inserted, TextEntry entry) {
+    const auto replacement = [&](Range range) {
+        const auto line = document_.lines()[document_.lineAt(range.start).line];
+        const auto prefix = segment(document_.text(), {line.start, std::min(range.start, line.end)});
+        const auto end = prefix.find_first_not_of(L'\t');
+        const auto indent = prefix.substr(0, end);
+        std::wstring result(1, L'\n');
+        result.append(indent);
+        result.append(inserted.substr(1));
+        return result;
+    };
+    const bool carryTabs = entry == TextEntry::newline && settings_.preserveNewlineTabs;
+    if (selectedRanges_.empty()) {
+        auto range = document_.selection();
+        if (entry == TextEntry::typed) range = preserveInlineTab(range, inserted);
+        if (carryTabs) replace(range, replacement(range));
+        else replace(range, inserted);
         return;
     }
     const auto ranges = mergeRanges(selectionRanges());
@@ -519,12 +562,15 @@ void Editor::replaceSelected(std::wstring_view inserted) {
     clearMultipleSelection();
     std::wstring text;
     text.reserve(document_.text().size());
-    const Offset caret = ranges.front().start + inserted.size();
-    Offset cursor = 0;
-    for (const auto range : ranges) {
-        text.append(segment(document_.text(), {cursor, range.start}));
-        text.append(inserted);
-        cursor = range.end;
+    Offset cursor = 0, caret = 0;
+    for (auto range = ranges.begin(); range != ranges.end(); ++range) {
+        auto replaced = entry == TextEntry::typed ? preserveInlineTab(*range, inserted) : *range;
+        if (std::next(range) != ranges.end()) replaced.end = std::min(replaced.end, std::next(range)->start);
+        text.append(segment(document_.text(), {cursor, replaced.start}));
+        if (carryTabs) text.append(replacement(replaced));
+        else text.append(inserted);
+        if (range == ranges.begin()) caret = text.size();
+        cursor = replaced.end;
     }
     text.append(std::wstring_view(document_.text()).substr(cursor));
     applyGridEdit({std::move(text), {caret, caret}}, true, std::move(before));
@@ -716,14 +762,20 @@ void Editor::tryPlacementClipboard() {
         const auto line = segment(projection_.text, row);
         const auto at = virtualCaret_ ? columnOffset(line, point.column) :
             std::clamp(projection_.toDisplay(caret), row.start, row.end) - row.start;
-        anchor = {projection_.toSource(row.start + at),
+        const auto mapped = projection_.toSource(row.start + at);
+        anchor = {virtualCaret_ ? mapped : caret,
             static_cast<std::ptrdiff_t>(point.column) - static_cast<std::ptrdiff_t>(gridColumns(line.substr(0, at))),
-            0, at == row.length() && at != 0};
+            0, at == row.length() && at != 0 && (virtualCaret_ || mapped == caret)};
     }
     beginPlacement();
     placement_->anchor = anchor;
     placement_->grid = std::move(grid);
     refreshPlacement();
+    const auto origin = placement_->sourceCaret;
+    if (origin.y >= canvasTop() && origin.y < canvasHeight_) {
+        const auto target = placementScreen(placement_->position);
+        scrollTo({viewportScroll_.x + target.x - origin.x, viewportScroll_.y + target.y - origin.y});
+    }
     movePlacement(placement_->position, true);
     SetFocus(edit_);
 }
@@ -738,6 +790,7 @@ void Editor::startCutPlacement(std::optional<Range> section) {
     if (lifted.grid.empty()) return;
     beginPlacement();
     auto& place = *placement_;
+    const auto source = caretAt(ranges.front().start);
     place.grid = std::move(lifted.grid);
     place.cut = std::move(ranges);
     place.mode = GridMode::overlap;
@@ -747,6 +800,10 @@ void Editor::startCutPlacement(std::optional<Range> section) {
     place.layout = stageVisualGrid(document_.text(), std::move(rows), place.cut);
     place.anchor = placementAnchor(place.position);
     refreshPlacement();
+    if (source.y >= canvasTop() && source.y < canvasHeight_) {
+        const auto target = placementScreen(place.position);
+        scrollTo({viewportScroll_.x + target.x - source.x, viewportScroll_.y + target.y - source.y});
+    }
     movePlacement(place.position, true);
     SetFocus(edit_);
 }
@@ -964,6 +1021,7 @@ bool Editor::placementPress(POINT point) {
         const auto origin = placement_->position;
         placement_->grab = GridOrigin{hit.line - origin.line, hit.column - origin.column};
         placement_->grabPointer = point;
+        SetCursor(grabbingCursor_);
     }
     SetCapture(workspace_);
     return true;
@@ -976,6 +1034,7 @@ bool Editor::placementRelease(POINT point) {
     if (placement_->grab) placementDrag(point);
     releasePlacementInput();
     if (apply) finishPlacement(true);
+    else refreshWorkspaceCursor();
     return true;
 }
 
@@ -1147,6 +1206,16 @@ bool Editor::finishPlacement(bool apply) {
         }
         bake = answer == IDYES;
     }
+    POINT destination{};
+    if (apply) {
+        destination = placementScreen(placement_->position);
+        if (!placement_->placed.empty()) {
+            const auto first = std::min_element(placement_->placed.begin(), placement_->placed.end(),
+                [](Range left, Range right) { return left.start < right.start; });
+            const auto point = gridPoint(placement_->view.text, placement_->preview.rows, first->start);
+            destination = placementScreen({static_cast<std::ptrdiff_t>(point.line), static_cast<std::ptrdiff_t>(point.column)});
+        }
+    }
     auto place = std::move(*placement_);
     placement_.reset();
     if (apply && (!place.placed.empty() || !place.cut.empty())) {
@@ -1161,7 +1230,14 @@ bool Editor::finishPlacement(bool apply) {
             edit.snapshot.selection = ranges.front();
             if (ranges.size() > 1) selectedRanges_ = std::move(ranges);
         }
-        applyGridEdit(std::move(edit.snapshot));
+        const auto selection = edit.snapshot.selection;
+        const bool anchor = destination.y >= canvasTop() && destination.y < canvasHeight_ &&
+            destination.x >= 0 && destination.x < canvasWidth_;
+        applyGridEdit(std::move(edit.snapshot), true, {}, !anchor);
+        if (anchor) {
+            const auto point = caretAt(selection.start);
+            scrollTo({viewportScroll_.x + point.x - destination.x, viewportScroll_.y + point.y - destination.y});
+        }
     } else {
         virtualCaret_.reset();
         layoutViewport();

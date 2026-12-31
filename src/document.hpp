@@ -48,6 +48,7 @@ struct StructureAnalysis {
     bool capEnabled{};
     std::array<int, 2> blankCaps{20, 20}; // Preceding, following, in tenths of a point.
     std::array<bool, 2> blankCapEnabled{true, true};
+    [[nodiscard]] std::int64_t contribution(StructureFactor factor, Offset units, bool capped = true) const;
     friend bool operator==(const StructureAnalysis&, const StructureAnalysis&) = default;
 };
 
@@ -59,6 +60,7 @@ std::optional<int> parseMultiplier(std::wstring_view value);
 struct ParagraphScore {
     std::int64_t weight{}, rawOrder{};
     Offset order{}, indentation{};
+    std::array<Offset, structureFactorCount> factors{};
 };
 
 struct ParagraphFragment {

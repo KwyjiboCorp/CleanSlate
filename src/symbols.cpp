@@ -215,15 +215,26 @@ bool Editor::toolbarWheel(WPARAM wParam, LPARAM lParam) {
     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
     ScreenToClient(workspace_, &point);
     const auto layout = toolbarLayout();
-    const auto panel = layout.panels[index(Tool::symbols)];
-    if (!PtInRect(&panel, point)) return false;
-    symbolWheel_ += GET_WHEEL_DELTA_WPARAM(wParam);
-    const auto delta = symbolWheel_ / WHEEL_DELTA;
-    symbolWheel_ %= WHEEL_DELTA;
-    if (delta) {
-        symbolTop_ = std::clamp(symbolTop_ - 3 * delta, 0, symbolScrollLimit(layout));
-        refreshToolbar();
+    const auto delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    const auto grid = panelClip(layout, toolControl(layout, Tool::symbols, ToolPart::grid));
+    const auto panel = panelClip(layout, layout.panels[index(Tool::symbols)]);
+    const auto symbolLimit = symbolScrollLimit(layout);
+    const bool overSymbols = PtInRect(layout.columnScroll.limit ? &grid : &panel, point);
+    if (overSymbols && !(GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) &&
+        (!layout.columnScroll.limit || (delta > 0 ? symbolTop_ > 0 : symbolTop_ < symbolLimit))) {
+        symbolWheel_ += delta;
+        const auto steps = symbolWheel_ / WHEEL_DELTA;
+        symbolWheel_ %= WHEEL_DELTA;
+        if (steps) {
+            symbolTop_ = std::clamp(symbolTop_ - 3 * steps, 0, symbolLimit);
+            refreshToolbar();
+        }
+        return true;
     }
+    auto viewport = layout.panelViewport;
+    if (!IsRectEmpty(&viewport)) viewport.right = layout.columnScroll.track.right + scale(3);
+    if (!PtInRect(&viewport, point)) return false;
+    setPanelScroll(layout.columnScroll.offset - MulDiv(delta, layout.unit(48), WHEEL_DELTA));
     return true;
 }
 

@@ -314,6 +314,8 @@ Settings Settings::load(const std::filesystem::path& path) {
         }
         else if (name == L"View") settings.paged = value == L"Paged";
         else if (name == L"PlainPageBreaks") settings.plainPageBreaks = value == L"On";
+        else if (name == L"PreserveInlineTabs") settings.preserveInlineTabs = value == L"On";
+        else if (name == L"PreserveNewlineTabs") settings.preserveNewlineTabs = value != L"Off";
         else if (name == L"SoftBreakSpace") settings.softBreakSpace = value == L"ZeroWidth" ? SoftBreakSpace::zeroWidth :
             value == L"Regular" ? SoftBreakSpace::regular : SoftBreakSpace::nonBreaking;
         else if (name == L"FormattingSigns") settings.formattingSigns = value == L"Off" ? CountVisibility::hidden :
@@ -453,6 +455,8 @@ bool Settings::save(const std::filesystem::path& path) const {
     else if (!dark) changes += L"Theme=Light\r\n";
     if (paged) changes += L"View=Paged\r\n";
     if (plainPageBreaks) changes += L"PlainPageBreaks=On\r\n";
+    if (preserveInlineTabs) changes += L"PreserveInlineTabs=On\r\n";
+    if (!preserveNewlineTabs) changes += L"PreserveNewlineTabs=Off\r\n";
     if (softBreakSpace == SoftBreakSpace::zeroWidth) changes += L"SoftBreakSpace=ZeroWidth\r\n";
     else if (softBreakSpace == SoftBreakSpace::regular) changes += L"SoftBreakSpace=Regular\r\n";
     if (formattingSigns == CountVisibility::selection) changes += L"FormattingSigns=Selection\r\n";

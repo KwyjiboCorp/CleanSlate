@@ -231,20 +231,35 @@ void Editor::renderHeader() {
 
     const auto divider = headerButton(HeaderPart::minimize).left - scale(3);
     stroke(dc, colors.line, divider, mid - scale(8), divider, mid + scale(8));
-    const auto name = path_.empty() ? std::wstring(L"Untitled.txt") : path_.filename().wstring();
-    const auto caption = name + (document_.dirty() ? L"  •" : L"");
-    const auto center = bounds.right / 2;
-    const int titleLeft = std::max(scale(appButtonWidth + 4), static_cast<int>(center - scale(220)));
-    const int titleRight = std::min(static_cast<int>(headerButton(HeaderPart::theme).left) - scale(7),
-        static_cast<int>(center + scale(220)));
+    const auto rect = headerFilename();
     const auto previous = SelectObject(dc, uiFont_);
-    if (titleRight > titleLeft) {
-        const auto half = std::min(center - titleLeft, titleRight - center);
-        const auto rect = half > scale(40) ? RECT{center - half, 0, center + half, bounds.bottom} :
-            RECT{titleLeft, 0, titleRight, bounds.bottom};
-        label(dc, caption, rect, colors.muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    if (!IsRectEmpty(&rect)) {
+        const bool open = popup_ == Popup::windows;
+        if (open) roundRect(dc, rect, scale(5), RGB(40, 42, 40));
+        label(dc, filenameLabel(), rect, open ? RGB(236, 238, 236) : colors.muted,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
     SelectObject(dc, previous);
+}
+
+RECT Editor::headerFilename() const {
+    RECT bounds{};
+    GetClientRect(header_, &bounds);
+    const auto center = bounds.right / 2;
+    const LONG left = std::max<LONG>(scale(appButtonWidth + 4), center - scale(220));
+    const LONG right = std::min<LONG>(headerButton(HeaderPart::theme).left - scale(7), center + scale(220));
+    if (right <= left) return {};
+    const auto title = filenameLabel();
+    const auto dc = GetDC(header_);
+    if (!dc) return {};
+    const auto previous = SelectObject(dc, uiFont_);
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, title.c_str(), static_cast<int>(title.size()), &extent);
+    SelectObject(dc, previous);
+    ReleaseDC(header_, dc);
+    const auto width = std::min(right - left, extent.cx + 2 * scale(8));
+    const auto x = std::clamp(center - width / 2, left, right - width);
+    return {x, scale(3), x + width, bounds.bottom - scale(3)};
 }
 
 RECT Editor::statusButton() const {
@@ -524,7 +539,8 @@ void Editor::drawMenu(const DRAWITEMSTRUCT& item) const {
         }
         padded.left += scale(15);
     }
-    label(item.hDC, name, padded, disabled ? colors.muted : colors.ink, DT_SINGLELINE | DT_VCENTER);
+    label(item.hDC, name, padded, disabled ? colors.muted : colors.ink,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     label(item.hDC, shortcut, padded, colors.muted, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
     SelectObject(item.hDC, previous);
 }
@@ -569,7 +585,7 @@ void Editor::openMenu() {
     add(Action::print);
     add(Action::pdf);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    add(Action::undo, document_.canUndo());
+    add(Action::undo, placement_ || document_.canUndo());
     add(Action::redo, document_.canRedo());
     add(Action::cut, hasSelection());
     add(Action::cutPlace, hasSelection());
@@ -614,7 +630,7 @@ void Editor::openWorkspaceMenu(POINT point) {
     const auto add = [&](Action action, bool enabled = true) {
         addMenuItem(menu, menuBase + static_cast<UINT>(action), commands[index(action)].label, enabled);
     };
-    add(Action::undo, document_.canUndo());
+    add(Action::undo, placement_ || document_.canUndo());
     add(Action::redo, document_.canRedo());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(Action::cut, hasSelection());
@@ -740,6 +756,49 @@ void Editor::openPlacementMenu(POINT point) {
     }
 }
 
+void Editor::openWindowsMenu() {
+    if (popup_ != Popup::none) return;
+    const auto rect = headerFilename();
+    std::vector<HWND> windows;
+    EnumWindows([](HWND candidate, LPARAM data) -> BOOL {
+        wchar_t name[32]{};
+        if (IsWindowVisible(candidate) && GetClassNameW(candidate, name, static_cast<int>(std::size(name))) &&
+            std::wstring_view(name) == L"CleanSlate")
+            reinterpret_cast<std::vector<HWND>*>(data)->push_back(candidate);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&windows));
+
+    const auto brush = CreateSolidBrush(palette().chrome);
+    const auto menu = createMenu(brush);
+    constexpr std::wstring_view suffix = L" — CleanSlate";
+    constexpr UINT firstWindow = 0xd000;
+    std::vector<std::wstring> titles;
+    titles.reserve(windows.size());
+    for (const auto candidate : windows) {
+        auto& title = titles.emplace_back(static_cast<std::size_t>(GetWindowTextLengthW(candidate)) + 1, L'\0');
+        title.resize(GetWindowTextW(candidate, title.data(), static_cast<int>(title.size())));
+        if (title.ends_with(suffix)) title.resize(title.size() - suffix.size());
+    }
+    for (std::size_t n = 0; n < windows.size(); ++n)
+        addMenuItem(menu, firstWindow + static_cast<UINT>(n), titles[n].c_str(), true, windows[n] == window_);
+    POINT anchor{rect.left, rect.bottom + scale(3)};
+    ClientToScreen(header_, &anchor);
+    popup_ = Popup::windows;
+    animateBar(false);
+    RedrawWindow(header_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    const auto chosen = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, window_, nullptr));
+    popup_ = Popup::none;
+    DestroyMenu(menu);
+    DeleteObject(brush);
+    InvalidateRect(header_, nullptr, FALSE);
+    if (chosen < firstWindow || chosen - firstWindow >= windows.size()) return;
+    const auto target = windows[chosen - firstWindow];
+    if (!IsWindow(target)) return;
+    const auto foreground = GetLastActivePopup(target);
+    if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
+    SetForegroundWindow(IsWindowVisible(foreground) ? foreground : target);
+}
+
 void Editor::openWindowMenu(POINT point) {
     if (busy() || popup_ != Popup::none) return;
     const auto brush = CreateSolidBrush(palette().chrome);
@@ -845,10 +904,13 @@ LRESULT Editor::headerMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (pressed != HeaderPart::none && pressed == headerPart(point)) headerCommand(pressed);
         return 0;
     }
-    case WM_RBUTTONUP:
-        if (placement_) finishPlacement(false);
+    case WM_RBUTTONUP: {
+        const auto label = headerFilename();
+        if (PtInRect(&label, point)) openWindowsMenu();
+        else if (placement_) finishPlacement(false);
         else openWindowMenu(point);
         return 0;
+    }
     case WM_CAPTURECHANGED:
         pressedPart_ = HeaderPart::none;
         captionPress_.reset();
@@ -1034,7 +1096,7 @@ void Editor::animateBar(bool bottom) {
     const auto distance = (bottom ? client.bottom - 1 - pointer.y : pointer.y) - height;
     const auto radius = interfaceFadeRadius();
     const double proximity = std::clamp((radius - distance) / (radius * (2.0 / 3.0)), 0.0, 1.0);
-    const bool held = bottom ? zoomGrab_ : (popup_ == Popup::app || popup_ == Popup::window ||
+    const bool held = bottom ? zoomGrab_ : (popup_ == Popup::app || popup_ == Popup::window || popup_ == Popup::windows ||
         pressedPart_ != HeaderPart::none || captionPress_.has_value());
     auto& animation = bottom ? statusAnimation_ : headerAnimation_;
     const auto progress = animation.progress;

@@ -303,7 +303,7 @@ private:
     bool maximized_{};
     bool cleanMode_{};
     bool changingWindowMode_{};
-    enum class Popup { none, app, window, section, workspace, placement, symbol };
+    enum class Popup { none, app, window, section, workspace, placement, symbol, windows, debug };
     Popup popup_{Popup::none};
     struct BarAnimation {
         double progress{1.0};
@@ -542,11 +542,15 @@ private:
     void drawVirtualRectangle(HDC dc) const;
     bool selectParagraphOnThirdClick(POINT point);
     void indent(bool increase);
-    void replaceSelected(std::wstring_view text);
+    enum class TextEntry { literal, typed, newline };
+    void replaceSelected(std::wstring_view text, TextEntry entry = TextEntry::literal);
+    void insertLineBreak(bool soft);
+    void typeText(std::wstring_view inserted, bool consecutive);
+    Range preserveInlineTab(Range range, std::wstring_view inserted) const;
     GridCopy copySelection(std::span<const Range> ranges, bool includeRectangles = true) const;
     bool writeGridClipboard(const GridCopy& copy, bool requireGrid = false);
     bool writeSelectionClipboard(std::span<const Range> ranges, bool includeRectangles = true);
-    void applyGridEdit(Snapshot snapshot, bool remapFolds = true, std::optional<HistoryView> before = {});
+    void applyGridEdit(Snapshot snapshot, bool remapFolds = true, std::optional<HistoryView> before = {}, bool showCaret = true);
     void startPlacement();
     void tryPlacementClipboard();
     void cancelPlacementClipboard();
@@ -588,14 +592,15 @@ private:
     enum class ToolField : std::size_t { query, replacement, symbolFilter, count };
     enum class ToolPart { none, button, handle, panel, pin, retract, previous, all, next, matchCase,
                           expandReplace, replaceOne, replaceAll, clearFilter, grid, gridScroll, query,
-                          replacement, filterField, symbolPreview, count };
+                          replacement, filterField, symbolPreview, debugOptions, debugLog, columnScroll, count };
     struct ToolBox { bool open{}, pinned{true}; };
     struct ToolLayout {
         double scale{1.0};
         int unit(int size) const;
         int railStart{}, railTravel{};
-        RECT handle{};
-        std::array<RECT, toolCount> buttons{}, panels{};
+        RECT handle{}, handleHit{}, panelViewport{}, debugLog{};
+        Scrollbar columnScroll{};
+        std::array<RECT, toolCount> buttons{}, buttonHits{}, panels{};
         std::array<std::array<RECT, static_cast<std::size_t>(ToolPart::count)>, toolCount> controls{};
         std::array<RECT, static_cast<std::size_t>(ToolField::count)> fields{};
         RECT findStatus{}, symbolName{};
@@ -604,7 +609,13 @@ private:
     struct Symbol { char32_t code; std::wstring name; };
     std::array<ToolBox, toolCount> tools_{};
     std::array<HWND, static_cast<std::size_t>(ToolField::count)> toolInputs_{};
-    HWND toolTips_{};
+    HWND toolTips_{}, debugLog_{};
+    std::wstring debugLogText_;
+    std::optional<SectionKey> debugSection_;
+    std::size_t debugRevision_{};
+    void refreshDebugLog(const ToolLayout& layout);
+    void debugOptions(RECT box);
+    static LRESULT CALLBACK toolEditProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     std::array<std::wstring, static_cast<std::size_t>(ToolField::count)> toolText_{};
     std::optional<ToolField> activeToolInput_;
     Paint::Buffer toolBuffer_;
@@ -616,7 +627,14 @@ private:
     std::optional<std::size_t> symbolPreview_;
     int symbolTop_{}, symbolWheel_{};
     bool symbolScrollGrab_{};
-    std::optional<int> toolbarGrab_;
+    struct ToolbarGrab { POINT origin; int anchor{}; bool moved{}; };
+    std::optional<ToolbarGrab> toolbarGrab_;
+    std::optional<int> panelScrollGrab_;
+    int panelScroll_{};
+    RECT panelClip(const ToolLayout& layout, RECT box) const;
+    void setPanelScroll(int value);
+    void movePanelScroll(POINT point);
+    void placeToolEdit(HWND input, RECT box, const ToolLayout& layout) const;
     struct SymbolPress { std::size_t item; POINT origin; bool preview; };
     std::optional<SymbolPress> symbolPress_;
     HWND symbolInsertionTarget_{};
@@ -709,6 +727,9 @@ private:
     RECT headerButton(HeaderPart part) const;
     void openMenu();
     void openWindowMenu(POINT point);
+    void openWindowsMenu();
+    RECT headerFilename() const;
+    std::wstring filenameLabel() const;
     HMENU createMenu(HBRUSH brush) const;
     void addMenuItem(HMENU menu, UINT id, const wchar_t* name, bool enabled = true, bool checked = false, HMENU child = nullptr) const;
     void measureMenu(MEASUREITEMSTRUCT& item) const;
@@ -739,7 +760,7 @@ private:
 
     Range editSelection() const;
     void captureSelection();
-    void applyEdit();
+    void applyEdit(bool fromComposition = false);
     std::wstring editText() const;
     Offset inputToDisplay(Offset offset) const;
     void syncInput(Range display, Offset caret);

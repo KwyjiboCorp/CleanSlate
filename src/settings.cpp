@@ -312,6 +312,8 @@ void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& dr
     CheckDlgButton(dialog, IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_HIERARCHY_SCORE, static_cast<UINT>(settings.hierarchyScore));
     CheckDlgButton(dialog, IDC_PLAIN_PAGE_BREAKS, settings.plainPageBreaks ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_PRESERVE_INLINE_TABS, settings.preserveInlineTabs ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, IDC_PRESERVE_NEWLINE_TABS, settings.preserveNewlineTabs ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, IDC_FORMATTING_SIGNS, static_cast<UINT>(settings.formattingSigns));
     const auto space = GetDlgItem(dialog, IDC_SOFT_BREAK_SPACE);
     for (const auto label : {L"Non-breaking space", L"Zero-width space", L"Regular space"})
@@ -336,6 +338,7 @@ SettingsPage settingsPage(int id) {
     case IDC_OPENING_NUMBER: case IDC_NUMBER_MULTIPLIER: case IDC_NUMBER_CHARACTERS:
         return SettingsPage::structure;
     case IDC_COMBINE_PARTIAL: case IDC_SMART_MERGE: case IDC_MERGE_HYPHENATED:
+    case IDC_PRESERVE_INLINE_TABS: case IDC_PRESERVE_NEWLINE_TABS:
     case IDC_SELECT_PARENT: case IDC_DRAG_COLLAPSE: case IDC_SOFT_BREAK_SPACE: case IDC_FORMATTING_SIGNS:
         return SettingsPage::editing;
     case IDC_SHOW_HANDLES: case IDC_HIDDEN_BLOCK: case IDC_HIDDEN_INFO:

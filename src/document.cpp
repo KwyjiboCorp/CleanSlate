@@ -347,6 +347,22 @@ bool Document::undo(HistoryView* view) { return restore(undo_, redo_, view); }
 
 bool Document::redo(HistoryView* view) { return restore(redo_, undo_, view); }
 
+std::int64_t StructureAnalysis::contribution(StructureFactor factor, Offset units, bool capped) const {
+    const auto index = static_cast<std::size_t>(factor);
+    if (!enabled[index]) return 0;
+    const auto weight = static_cast<std::int64_t>(units) * multipliers[index];
+    if (capped && (factor == StructureFactor::blanks || factor == StructureFactor::followingBlanks)) {
+        const auto capIndex = factor == StructureFactor::blanks ? 0u : 1u;
+        const auto limit = static_cast<std::int64_t>(blankCaps[capIndex]);
+        if (blankCapEnabled[capIndex]) return std::clamp(weight, -limit, limit);
+    }
+    return weight;
+}
+
+static bool structureBlank(std::wstring_view line) {
+    return line.find_first_not_of(L'\t') == line.npos;
+}
+
 void Document::updateStructure() {
     ++revision_;
     dirty_ = current_.text != saved_;
@@ -357,22 +373,18 @@ void Document::updateStructure() {
     const auto& text = current_.text;
     tree.content = {text.size(), text.size()};
     const auto& rules = analysis_;
-    const auto weight = [&](std::size_t factor, Offset value) -> std::int64_t {
-        return rules.enabled[factor] ? static_cast<std::int64_t>(value) * rules.multipliers[factor] : 0;
-    };
     const auto& characters = characterTypes();
     std::set<std::size_t, std::greater<>> collectionLevels;
     Offset blanks = 0, longest = 0;
     bool shortOpening = false, hardBoundary = false;
-    const auto blankWeight = [&](StructureFactor factor, std::size_t cap) {
-        const auto contribution = weight(static_cast<std::size_t>(factor), longest ? longest - 1 : 0);
-        const auto limit = static_cast<std::int64_t>(rules.blankCaps[cap]);
-        return rules.blankCapEnabled[cap] ? std::clamp(contribution, -limit, limit) : contribution;
-    };
+    const auto blankUnits = [&] { return longest ? longest - 1 : 0; };
     const auto finishParagraph = [&] {
         auto& score = tree.scores.back();
-        score.weight += weight(1, score.indentation) + weight(3, shortOpening) +
-            blankWeight(StructureFactor::followingBlanks, 1);
+        score.factors[static_cast<std::size_t>(StructureFactor::indentation)] = score.indentation;
+        score.factors[static_cast<std::size_t>(StructureFactor::shortLine)] = shortOpening;
+        score.factors[static_cast<std::size_t>(StructureFactor::followingBlanks)] = blankUnits();
+        for (std::size_t i = 0; i < score.factors.size(); ++i)
+            score.weight += rules.contribution(static_cast<StructureFactor>(i), score.factors[i]);
         const auto size = static_cast<std::int64_t>(std::max(1u, rules.orderSize)) * 10;
         score.rawOrder = score.weight / size - (score.weight % size < 0);
         const auto order = static_cast<Offset>(std::max<std::int64_t>(0, score.rawOrder));
@@ -382,7 +394,7 @@ void Document::updateStructure() {
     for (const auto line : lines_) {
         const bool pageEnds = line.end < text.size() && text[line.end] == pageBreakCharacter;
         if (pageEnds) pageBreaks_.push_back(line.end);
-        if (!line.length()) {
+        if (structureBlank(segment(text, line))) {
             if (pageEnds) {
                 hardBoundary = true;
                 blanks = 0;
@@ -426,10 +438,13 @@ void Document::updateStructure() {
                 }
             }
             shortOpening = words <= rules.shortWords;
-            const auto firstWeight = blankWeight(StructureFactor::blanks, 0) +
-                weight(2, cased && upper * 100 >= cased * rules.uppercasePercent) +
-                weight(4, opening ? rules.firstBonus : 0) + weight(5, number);
-            tree.scores.push_back({firstWeight, 0, 0, indent});
+            auto& score = tree.scores.emplace_back();
+            score.indentation = indent;
+            score.factors[static_cast<std::size_t>(StructureFactor::blanks)] = blankUnits();
+            score.factors[static_cast<std::size_t>(StructureFactor::uppercase)] =
+                cased && upper * 100 >= cased * rules.uppercasePercent;
+            score.factors[static_cast<std::size_t>(StructureFactor::firstParagraph)] = opening ? rules.firstBonus : 0;
+            score.factors[static_cast<std::size_t>(StructureFactor::openingNumber)] = number;
         } else {
             tree.paragraphs.back().end = line.end;
             tree.scores.back().indentation = std::min(tree.scores.back().indentation, indent);
@@ -780,7 +795,7 @@ Projection projectCompactFolds(std::wstring_view text, std::vector<Range> sectio
                 if (startParagraph) paragraphs.push_back(line);
                 else paragraphs.back().end = line.end;
                 startParagraph = false;
-            } else if (!line.length()) startParagraph = true;
+            } else if (structureBlank(value)) startParagraph = true;
             if (line.end < section.end && text[line.end] == pageBreakCharacter) startParagraph = true;
         }
         if (paragraphs.empty()) continue;

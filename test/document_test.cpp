@@ -600,6 +600,16 @@ void manualPageBreaksAndEmptyLineScores() {
     document.setStructureAnalysis(rules);
     require(document.structure().scores[0].weight == 9 && document.structure().scores[1].weight == 42,
         "Turning both caps off exposes the full signed-tenths score");
+
+    document.reset(L"A\n\t\n\t\t\nB\n\t \t\nC");
+    const auto& structure = document.structure();
+    require(structure.paragraphs.size() == 2 && structure.boundaries[0].strength == 2,
+        "Tab-only lines count as blank, while a tab and space on the same line break the blank run");
+    require(structure.scores[0].weight == 3 && structure.scores[1].weight == 10,
+        "Both blank-line rules count tabs-only rows and subtract the separator");
+    require(structure.scores[0].factors[static_cast<std::size_t>(StructureFactor::followingBlanks)] == 1 &&
+        structure.scores[1].factors[static_cast<std::size_t>(StructureFactor::blanks)] == 1,
+        "The score records the factor inputs used by the paragraph log");
 }
 
 int main() {

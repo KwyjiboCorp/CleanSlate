@@ -165,7 +165,8 @@ void Editor::openFoldMenu(POINT point) {
 
 void Editor::expandForEdit(Range span) {
     if (folded_.empty()) return;
-    const auto caret = selectionBackward_ ? document_.selection().start : document_.selection().end;
+    const auto selected = selectionBackward_ ? document_.selection().start : document_.selection().end;
+    const auto caret = span.start <= selected && selected <= span.end ? selected : span.start;
     const auto anchor = caretAt(caret);
     if (!std::erase_if(folded_, [&](const CollapsedSection& fold) {
         const auto section = fold.range();
@@ -175,7 +176,8 @@ void Editor::expandForEdit(Range span) {
     invalidateFolds();
     synchronize(false);
     const auto now = caretAt(caret);
-    scrollTo({viewportScroll_.x + now.x - anchor.x, viewportScroll_.y + now.y - anchor.y});
+    if (anchor.y >= canvasTop() && anchor.y < canvasHeight_)
+        scrollTo({viewportScroll_.x + now.x - anchor.x, viewportScroll_.y + now.y - anchor.y});
 }
 
 void Editor::toggleFoldAt(SectionKey key) {

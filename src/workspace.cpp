@@ -405,7 +405,7 @@ void Editor::replace(Range span, std::wstring_view inserted, bool consecutive, s
     updateTitle();
 }
 
-void Editor::applyEdit() {
+void Editor::applyEdit(bool fromComposition) {
     if (busy()) return;
     if (synchronizing_ || composing_ || drag_) return;
     const auto current = editText();
@@ -421,8 +421,9 @@ void Editor::applyEdit() {
         span = {projection_.toSource(span.start), projection_.toSource(span.end)};
     } else span = document_.selection();
     inputText_ = current;
-    replace(overtypeInput_ ? overtypeSpan(span, change.inserted) : span, change.inserted,
-        before.length() == 0, activePage_);
+    if (overtypeInput_) span = overtypeSpan(span, change.inserted);
+    if (fromComposition) span = preserveInlineTab(span, change.inserted);
+    replace(span, change.inserted, before.length() == 0, activePage_);
 }
 
 Range Editor::overtypeSpan(Range span, std::wstring_view inserted) const {
@@ -430,6 +431,7 @@ Range Editor::overtypeSpan(Range span, std::wstring_view inserted) const {
     const auto& text = document_.text();
     for (Offset n = 0; n < inserted.size() && span.end < text.size() &&
          !hardLineBreak(inserted[n]) && !hardLineBreak(text[span.end]); n = nextGlyph(inserted, n)) {
+        if (settings_.preserveInlineTabs && text[span.end] == L'\t' && inserted[n] != L'\t') break;
         const auto next = nextGlyph(text, span.end);
         if (std::any_of(projection_.folds.begin(), projection_.folds.end(), [&](const Projection::Fold& fold) {
             return span.end < fold.source.end && fold.source.start < next;
@@ -507,13 +509,12 @@ LRESULT Editor::editMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             if (inserted.empty() && code >= 0xdc00 && code <= 0xdfff) return 0;
             inserted += code;
             captureSelection();
-            if (selectedRanges_.empty()) replace(overtypeSpan(document_.selection(), inserted), inserted, true, activePage_);
-            else replaceSelected(inserted);
+            typeText(inserted, true);
             return 0;
         }
         if (message == WM_CHAR && wParam == L'\r' && !composing_) {
             captureSelection();
-            replaceSelected(L"\n");
+            insertLineBreak(false);
             return 0;
         }
         if (message == WM_COPY || message == WM_CUT) { run(message == WM_CUT ? Action::cut : Action::copy); return 0; }
@@ -552,7 +553,7 @@ LRESULT Editor::editMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             composing_ = false;
             composition_.clear();
             overtypeInput_ = overtyping_;
-            applyEdit();
+            applyEdit(true);
             overtypeInput_ = false;
             positionComposition();
             repaintGutter();
@@ -970,9 +971,11 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         symbolScrollGrab_ = false;
         if (symbolPress_ && symbolPress_->preview) repaintGutter();
         symbolPress_.reset();
+        panelScrollGrab_.reset();
         if (toolbarGrab_) {
+            const bool moved = toolbarGrab_->moved;
             toolbarGrab_.reset();
-            saveSettings();
+            if (moved) saveSettings();
         }
         endAutoscroll();
         if (placement_) {
@@ -1005,20 +1008,21 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             ScreenToClient(workspace_, &point);
             const auto grip = marginGrip();
             if (placement_) {
-                SetCursor(LoadCursorW(nullptr, placementContains(point) ? IDC_SIZEALL : IDC_ARROW));
+                SetCursor(placement_->grab ? grabbingCursor_ : LoadCursorW(nullptr, placementContains(point) ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
-            if ((drag_ && drag_->moved) || autoscroll_) {
+            if ((drag_ && drag_->moved) || (textDrag_ && textDrag_->moving) || autoscroll_) {
                 SetCursor(autoscroll_ ? autoscrollCursor(point) : grabbingCursor_);
                 return TRUE;
             }
             const auto tool = toolHit(point);
-            if (toolbarGrab_ || tool.part == ToolPart::handle) {
-                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            if ((toolbarGrab_ && toolbarGrab_->moved) || panelScrollGrab_) {
+                SetCursor(grabbingCursor_);
                 return TRUE;
             }
             if (tool.part != ToolPart::none && !marginGrab_ && !wrapGrab_) {
-                const bool field = tool.part == ToolPart::query || tool.part == ToolPart::replacement || tool.part == ToolPart::filterField;
+                const bool field = tool.part == ToolPart::query || tool.part == ToolPart::replacement ||
+                    tool.part == ToolPart::filterField || tool.part == ToolPart::debugLog;
                 SetCursor(LoadCursorW(nullptr, field ? IDC_IBEAM : tool.part == ToolPart::panel ? IDC_ARROW : IDC_HAND));
                 return TRUE;
             }
@@ -1400,13 +1404,10 @@ void Editor::drawPlainPageBreaks(HDC dc) {
     const auto saved = SaveDC(dc);
     IntersectClipRect(dc, left, canvasTop(), std::min(right, canvasWidth_), canvasHeight_);
     int lastY = -1;
-    const auto draw = [&](Offset start, COLORREF ink) {
-        const auto displayed = projection_.toDisplay(start);
-        const auto* fold = projection_.foldCovering(start);
-        if (projection_.toSource(displayed) != start || (fold && start > fold->section)) return true;
+    const auto draw = [&](Offset displayed, COLORREF ink, Offset additional = 0) {
         const auto y = body.top + pageUnit(static_cast<int>(plainLineAt(displayed)) * paperLine);
         if (y >= canvasHeight_) return false;
-        if (y < canvasTop() || y == lastY) return true;
+        if (y + (additional ? plainLine_ : 0) < canvasTop() || y == lastY) return true;
         lastY = y;
         const int length = right - left;
         const int dashes = std::max(1, (length + scale(8)) / scale(25));
@@ -1416,17 +1417,70 @@ void Editor::drawPlainPageBreaks(HDC dc) {
             if (x >= canvasWidth_) break;
             stroke(dc, ink, x, y, x + width, y);
         }
+        if (additional) {
+            const auto prior = SelectObject(dc, editFont_);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, ink);
+            const auto cell = std::max(1, advance_);
+            const auto remainder = ((left - body.left) % cell + cell) % cell;
+            const auto label = L"+" + std::to_wstring(additional);
+            TextOutW(dc, left + (cell - remainder) % cell, y + scale(1), label.c_str(), static_cast<int>(label.size()));
+            SelectObject(dc, prior);
+        }
         return true;
     };
-    if (settings_.plainPageBreaks) {
-        const auto& sheets = printedPages();
-        for (auto n = std::max<std::size_t>(1, pageIndexAt(sheets, source)); n < sheets.size(); ++n)
-            if (!draw(sheets[n].source().start, palette().line)) break;
+    const auto& manual = document_.pageBreaks();
+    const auto firstPrinted = [](const std::vector<Page>& pages, Offset offset) {
+        return std::lower_bound(std::next(pages.begin()), pages.end(), offset,
+            [](const Page& page, Offset start) { return page.source().start < start; });
+    };
+    const auto* sheets = settings_.plainPageBreaks ? &printedPages() : nullptr;
+    if (sheets && !sheets->empty()) {
+        for (auto page = firstPrinted(*sheets, source); page != sheets->end();) {
+            const auto start = page->source().start;
+            const auto* fold = projection_.foldCovering(start);
+            if (fold && start > fold->section) {
+                page = firstPrinted(*sheets, fold->sectionEnd);
+                continue;
+            }
+            if (!draw(projection_.toDisplay(start), palette().line)) break;
+            ++page;
+        }
     }
     lastY = -1;
-    const auto& breaks = document_.pageBreaks();
-    for (auto i = std::lower_bound(breaks.begin(), breaks.end(), source ? source - 1 : 0); i != breaks.end(); ++i)
-        if (!projection_.foldCovering(*i) && !draw(*i + 1, palette().muted)) break;
+    for (auto mark = std::lower_bound(manual.begin(), manual.end(), source ? source - 1 : 0); mark != manual.end();) {
+        if (const auto* fold = projection_.foldCovering(*mark)) {
+            mark = std::lower_bound(mark, manual.end(), fold->sectionEnd);
+            continue;
+        }
+        if (!draw(projection_.toDisplay(*mark + 1), palette().muted)) break;
+        ++mark;
+    }
+    lastY = -1;
+    const auto* covering = projection_.foldCovering(source);
+    const auto start = covering ? covering->section : source;
+    auto fold = std::lower_bound(projection_.folds.begin(), projection_.folds.end(), start,
+        [](const Projection::Fold& hidden, Offset position) { return hidden.section < position; });
+    for (; fold != projection_.folds.end(); ++fold) {
+        if (!fold->marker.length()) continue;
+        const auto y = body.top + pageUnit(static_cast<int>(plainLineAt(fold->marker.start)) * paperLine);
+        if (y >= canvasHeight_) break;
+        if (y + plainLine_ < canvasTop()) continue;
+        const auto firstManual = std::lower_bound(manual.begin(), manual.end(), fold->section);
+        const auto lastManual = std::lower_bound(firstManual, manual.end(), fold->sectionEnd);
+        auto count = static_cast<Offset>(lastManual - firstManual);
+        if (sheets && !sheets->empty()) {
+            const auto first = firstPrinted(*sheets, fold->section + 1);
+            const auto last = firstPrinted(*sheets, fold->sectionEnd);
+            count += static_cast<Offset>(last - first);
+            for (auto mark = firstManual; mark != lastManual; ++mark) {
+                const auto page = std::lower_bound(first, last, *mark + 1,
+                    [](const Page& candidate, Offset offset) { return candidate.source().start < offset; });
+                if (page != last && page->source().start == *mark + 1) --count;
+            }
+        }
+        if (count) draw(fold->marker.start, firstManual == lastManual ? palette().line : palette().muted, count - 1);
+    }
     RestoreDC(dc, saved);
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CleanSlate VERSION 0.6.10 LANGUAGES CXX)
+project(CleanSlate VERSION 0.6.11 LANGUAGES CXX)
 
 include(CTest)
 
@@ -26,6 +26,7 @@ if(WIN32)
         src/operations.cpp
         src/toolbar.cpp
         src/toolsearch.cpp
+        src/tooldebug.cpp
         src/symbols.cpp
         resources/CleanSlate.rc
     )

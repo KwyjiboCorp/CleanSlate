@@ -9,8 +9,8 @@ IDR_UNICODE_NAMES RCDATA "UnicodeNames.bin"
 IDR_UNICODE_LICENSE RCDATA "Unicode-LICENSE.txt"
 1 RT_MANIFEST "CleanSlate.manifest"
 1 VERSIONINFO
-FILEVERSION 0,6,10,0
-PRODUCTVERSION 0,6,10,0
+FILEVERSION 0,6,11,0
+PRODUCTVERSION 0,6,11,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -20,11 +20,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CleanSlate Plain Text Editor"
-            VALUE "FileVersion", "0.6.10"
+            VALUE "FileVersion", "0.6.11"
             VALUE "InternalName", "CleanSlate"
             VALUE "OriginalFilename", "CleanSlate.exe"
             VALUE "ProductName", "CleanSlate"
-            VALUE "ProductVersion", "0.6.10"
+            VALUE "ProductVersion", "0.6.11"
         END
     END
     BLOCK "VarFileInfo"
@@ -132,9 +132,11 @@ BEGIN
     AUTOCHECKBOX "Double-click paragraph handle selects parent", IDC_SELECT_PARENT, 125, 130, 207, 12
     LTEXT "Collapse drag above workspace height (%)", 1260, 125, 153, 192, 12
     EDITTEXT IDC_DRAG_COLLAPSE, 322, 150, 42, 15, ES_NUMBER | WS_TABSTOP
-    LTEXT "Shift+Enter space", 1261, 125, 217, 101, 12
-    COMBOBOX IDC_SOFT_BREAK_SPACE, 231, 214, 130, 65, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP
-    AUTO3STATE "Formatting signs (shaded for selection)", IDC_FORMATTING_SIGNS, 125, 242, 231, 12
+    AUTOCHECKBOX "Preserve in-line tabulation when typing", IDC_PRESERVE_INLINE_TABS, 125, 217, 172, 12
+    AUTOCHECKBOX "Preserve current tabulation on new line", IDC_PRESERVE_NEWLINE_TABS, 125, 242, 172, 12
+    LTEXT "Shift+Enter space", 1261, 300, 218, 66, 12
+    COMBOBOX IDC_SOFT_BREAK_SPACE, 367, 214, 90, 65, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP
+    AUTO3STATE "Formatting signs (shaded for selection)", IDC_FORMATTING_SIGNS, 300, 242, 152, 12
 
     LTEXT "Toolbar position", 1280, 125, 67, 112, 12
     COMBOBOX IDC_TOOLBAR_POSITION, 240, 64, 154, 60, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP

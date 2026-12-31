@@ -479,6 +479,10 @@ bool Editor::preTranslate(const MSG& message) {
         if (key == VK_ESCAPE) return true;
     }
     if (placement_) {
+        if (matches(settings_.keys[index(Action::undo)], key, mods)) {
+            placementKey_ = key;
+            return run(Action::undo);
+        }
         if (key == VK_RETURN && mods == 0) { placementEnter_ = true; return true; }
         if (key == VK_ESCAPE || key == VK_BACK || key == VK_DELETE || (mods == control && key == 'X')) {
             placementKey_ = key;
@@ -519,9 +523,8 @@ bool Editor::preTranslate(const MSG& message) {
     }
     if (message.hwnd == edit_ && key == VK_RETURN && (mods == control || mods == shift || mods == 0) && !composing_) {
         captureSelection();
-        const std::wstring_view soft[] = {L"\n\u00a0", L"\n\u200b", L"\n "};
-        replaceSelected(mods == control ? L"\f" :
-            mods == shift ? soft[static_cast<std::size_t>(settings_.softBreakSpace)] : L"\n");
+        if (mods == control) replaceSelected(L"\f");
+        else insertLineBreak(mods == shift);
         return true;
     }
     if ((mods == (control | alt)) && (key == 'V' || key == 'X') && (message.lParam & (1L << 30)) &&
@@ -596,11 +599,15 @@ void Editor::applyThemePreference() {
     updateTheme();
 }
 
+std::wstring Editor::filenameLabel() const {
+    auto title = path_.empty() ? std::wstring(L"Untitled.txt") : path_.filename().wstring();
+    if (document_.dirty()) title += L"  •";
+    return title;
+}
+
 void Editor::updateTitle() {
-    std::wstring name = path_.empty() ? L"Untitled.txt" : path_.filename().wstring();
-    if (document_.dirty()) name += L"  •";
-    name += L" — CleanSlate";
-    SetWindowTextW(window_, name.c_str());
+    const auto title = filenameLabel() + L" — CleanSlate";
+    SetWindowTextW(window_, title.c_str());
     InvalidateRect(header_, nullptr, FALSE);
 }
 
@@ -961,6 +968,7 @@ bool Editor::run(Action action) {
             abandonDestination(action == Action::cut);
             return true;
         }
+        if (placement_ && action == Action::undo) return finishPlacement(false);
         if (action != Action::view && !resolvePlacement()) return true;
         switch (action) {
         case Action::newFile: if (confirmClose()) reset(); break;
@@ -1046,8 +1054,7 @@ bool Editor::run(Action action) {
             captureSelection();
             {
                 const std::wstring_view text = action == Action::emDash ? L"—" : action == Action::enDash ? L"–" : L"\u00a0";
-                if (selectedRanges_.empty()) replace(overtypeSpan(document_.selection(), text), text);
-                else replaceSelected(text);
+                typeText(text, false);
             }
             break;
         case Action::settings: {

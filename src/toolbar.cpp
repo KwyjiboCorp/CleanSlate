@@ -57,55 +57,59 @@ Editor::ToolLayout Editor::toolbarLayout() const {
     result.railStart = start;
     result.railTravel = std::max(0, height - (visible + 1) * button - visible * gap);
     auto iconY = start + MulDiv(result.railTravel, settings_.toolbar.offset, 1000);
-    if (visible) result.handle = {left, iconY, left + button, iconY + button};
+    const auto railHit = [&](RECT rect) {
+        InflateRect(&rect, scale(4), 0);
+        rect.top -= gap / 2;
+        rect.bottom += gap - gap / 2;
+        return rect;
+    };
+    if (visible) {
+        result.handle = {left, iconY, left + button, iconY + button};
+        result.handleHit = railHit(result.handle);
+    }
     iconY += button + gap;
     for (const auto tool : settings_.toolbar.order) {
         if (!settings_.toolbar.visible[index(tool)]) continue;
-        result.buttons[index(tool)] = {left, iconY, left + button, iconY + button};
+        auto& box = result.buttons[index(tool)];
+        box = {left, iconY, left + button, iconY + button};
+        result.buttonHits[index(tool)] = railHit(box);
         iconY += button + gap;
     }
 
-    const bool findOpen = tools_[index(Tool::find)].open;
-    const bool symbolsOpen = tools_[index(Tool::symbols)].open;
-    const auto findHeight = replaceExpanded_ ? 184 : 113;
-    const auto minHeight = std::max(findOpen ? findHeight : 0, symbolsOpen ? 157 : 0);
-    // Keep controls usable at distant workspace zooms and fit them in a short window.
     const auto minimumScale = dpi_ / 96.0 * 0.65;
-    const auto heightScale = static_cast<double>(height) / std::max(1, minHeight);
-    result.scale = std::min(std::max(pageScale_, minimumScale), heightScale);
+    const auto widthScale = std::max(leftSpace, rightSpace) / 184.0;
+    result.scale = std::clamp(pageScale_, minimumScale, std::max(minimumScale, widthScale));
     const auto u = [&](int size) { return result.unit(size); };
-    const auto desiredWidth = u(310);
-    const bool preferRight = rightSpace >= desiredWidth || rightSpace > leftSpace;
-    const bool sideBySide = findOpen && symbolsOpen && height < u(findHeight + 177) + gap;
-    const bool split = sideBySide && std::min(leftSpace, rightSpace) >= u(146) &&
-        std::max(leftSpace, rightSpace) < 2 * u(184) + gap;
-    const auto preferredSpace = preferRight ? rightSpace : leftSpace;
-    const auto sharedWidth = std::min(desiredWidth, sideBySide && !split ? (preferredSpace - gap) / 2 : preferredSpace);
-    const auto findPixels = u(findHeight);
-    const auto symbolPixels = std::min(u(342),
-        height - (findOpen && !sideBySide ? findPixels + gap : 0));
+    const bool right = rightSpace >= u(310) || rightSpace > leftSpace;
+    const auto width = std::min(u(310), right ? rightSpace : leftSpace);
+    const auto x = right ? rightStart : leftEnd - width;
+    const std::array panelHeights{u(replaceExpanded_ ? 184 : 113), u(342), u(286)};
+    int remaining = 0;
+    for (const auto tool : settings_.toolbar.order)
+        if (tools_[index(tool)].open) remaining += panelHeights[index(tool)] + gap;
+    remaining = std::max(0, remaining - gap);
 
-    auto remaining = (findOpen ? findPixels : 0) + (symbolsOpen ? symbolPixels : 0) +
-        (findOpen && symbolsOpen && !sideBySide ? gap : 0);
-    auto y = start;
-    int shown = 0;
+    auto& scroll = result.columnScroll;
+    scroll.limit = std::max(0, remaining - height);
+    scroll.offset = std::clamp(panelScroll_, 0, scroll.limit);
+    if (scroll.limit && width > 0) {
+        result.panelViewport = {x, start, x + width, bottom};
+        const auto half = scale(2);
+        scroll.track = {x + width - half, start, x + width + half + 1, bottom};
+        const auto thumbHeight = std::clamp(MulDiv(height, height, remaining), std::min(height, scale(18)), height);
+        const auto y = start + MulDiv(height - thumbHeight, scroll.offset, scroll.limit);
+        scroll.thumb = {scroll.track.left, y, scroll.track.right, y + thumbHeight};
+    }
+
+    auto y = start - scroll.offset;
     for (const auto tool : settings_.toolbar.order) {
         if (!tools_[index(tool)].open) continue;
-        const bool right = split && shown ? !preferRight : preferRight;
-        const auto width = split ? std::min(desiredWidth, right ? rightSpace : leftSpace) : sharedWidth;
-        const auto distance = sideBySide && !split ? shown * (width + gap) : 0;
-        const auto x = right ? rightStart + distance : leftEnd - width - distance;
-        const auto panelHeight = tool == Tool::find ? findPixels : symbolPixels;
         const auto anchor = result.buttons[index(tool)];
-        if (sideBySide)
-            y = std::clamp(anchor.top ? static_cast<int>(anchor.top) : result.railStart, start, std::max(start, bottom - panelHeight));
-        else
-            y = std::max(y, std::min(static_cast<int>(anchor.top), bottom - remaining));
-        if (width > 0 && panelHeight > 0)
-            result.panels[index(tool)] = {x, y, x + width, std::min(bottom, y + panelHeight)};
-        ++shown;
+        if (!scroll.limit) y = std::max(y, std::min(static_cast<int>(anchor.top), bottom - remaining));
+        const auto panelHeight = panelHeights[index(tool)];
+        if (width > 0) result.panels[index(tool)] = {x, y, x + width, y + panelHeight};
         remaining -= panelHeight + gap;
-        if (!sideBySide) y += panelHeight + gap;
+        y += panelHeight + gap;
     }
 
     const auto place = [&](Tool tool, ToolPart part, RECT rect) {
@@ -146,7 +150,7 @@ Editor::ToolLayout Editor::toolbarLayout() const {
                 place(tool, ToolPart::replacement, field);
                 row(tool, {l, top + u(136), r, top + u(161)}, {ToolPart::replaceOne, ToolPart::replaceAll});
             }
-        } else {
+        } else if (tool == Tool::symbols) {
             const auto keyWidth = std::min<LONG>(u(56), std::max<LONG>(u(27), (r - l) / 3));
             place(tool, ToolPart::symbolPreview, {l, top, l + keyWidth, top + u(55)});
             const auto text = l + keyWidth + u(10);
@@ -158,6 +162,10 @@ Editor::ToolLayout Editor::toolbarLayout() const {
             const auto gridBottom = footer - u(5);
             place(tool, ToolPart::grid, {l, top + u(67), r - u(10), gridBottom});
             place(tool, ToolPart::gridScroll, {r - u(6), top + u(67), r, gridBottom});
+        } else {
+            place(tool, ToolPart::debugOptions, {l, footer, l + u(21), footer + u(19)});
+            result.debugLog = {l, top, r, footer - u(6)};
+            place(tool, ToolPart::debugLog, result.debugLog);
         }
     }
     return result;
@@ -167,14 +175,71 @@ RECT Editor::toolControl(const ToolLayout& layout, Tool tool, ToolPart part) con
     return layout.controls[index(tool)][static_cast<std::size_t>(part)];
 }
 
+RECT Editor::panelClip(const ToolLayout& layout, RECT box) const {
+    if (!IsRectEmpty(&layout.panelViewport)) IntersectRect(&box, &box, &layout.panelViewport);
+    return box;
+}
+
+void Editor::placeToolEdit(HWND input, RECT box, const ToolLayout& layout) const {
+    RECT existing{};
+    GetWindowRect(input, &existing);
+    MapWindowPoints(nullptr, workspace_, reinterpret_cast<POINT*>(&existing), 2);
+    if (!EqualRect(&box, &existing))
+        SetWindowPos(input, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    const auto visible = panelClip(layout, box);
+    RECT region{};
+    const auto previous = GetWindowRgnBox(input, &region);
+    if (EqualRect(&box, &visible)) {
+        if (previous != ERROR) SetWindowRgn(input, nullptr, TRUE);
+        return;
+    }
+    auto local = visible;
+    if (!IsRectEmpty(&local)) OffsetRect(&local, -box.left, -box.top);
+    if (previous != ERROR && EqualRect(&local, &region)) return;
+    if (const auto clip = CreateRectRgnIndirect(&local))
+        if (!SetWindowRgn(input, clip, TRUE)) DeleteObject(clip);
+}
+
+void Editor::setPanelScroll(int value) {
+    const auto bar = toolbarLayout().columnScroll;
+    const auto position = std::clamp(value, 0, bar.limit);
+    if (position == bar.offset) return;
+    panelScroll_ = position;
+    refreshToolbar();
+    repaintGutter();
+}
+
+void Editor::movePanelScroll(POINT point) {
+    const auto bar = toolbarLayout().columnScroll;
+    const auto travel = bar.track.bottom - bar.track.top - (bar.thumb.bottom - bar.thumb.top);
+    if (travel > 0) setPanelScroll(MulDiv(point.y - *panelScrollGrab_ - bar.track.top, bar.limit, travel));
+}
+
+LRESULT CALLBACK Editor::toolEditProc(HWND input, UINT message, WPARAM wParam, LPARAM lParam,
+                                     UINT_PTR subclass, DWORD_PTR data) {
+    const auto editor = reinterpret_cast<Editor*>(data);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(input, toolEditProc, subclass);
+    if (message == WM_MOUSEWHEEL && editor->toolbarWheel(wParam, lParam)) return 0;
+    if (message == WM_KEYDOWN && wParam == VK_ESCAPE && input == editor->debugLog_) {
+        SetFocus(editor->edit_);
+        return 0;
+    }
+    return DefSubclassProc(input, message, wParam, lParam);
+}
+
 Editor::ToolHit Editor::toolHit(POINT point) const {
     const auto layout = toolbarLayout();
-    if (PtInRect(&layout.handle, point)) return {Tool::find, ToolPart::handle};
+    if (PtInRect(&layout.handleHit, point)) return {Tool::find, ToolPart::handle};
     for (const auto tool : settings_.toolbar.order) {
-        if (PtInRect(&layout.buttons[index(tool)], point)) return {tool, ToolPart::button};
+        if (PtInRect(&layout.buttonHits[index(tool)], point)) return {tool, ToolPart::button};
     }
+    auto track = layout.columnScroll.track;
+    if (!IsRectEmpty(&track)) InflateRect(&track, scale(3), 0);
+    if (PtInRect(&track, point)) return {Tool::find, ToolPart::columnScroll};
     for (const auto tool : settings_.toolbar.order) {
-        if (!PtInRect(&layout.panels[index(tool)], point)) continue;
+        const auto panel = panelClip(layout, layout.panels[index(tool)]);
+        if (!PtInRect(&panel, point)) continue;
         for (auto part = static_cast<std::size_t>(ToolPart::pin); part < static_cast<std::size_t>(ToolPart::count); ++part) {
             const auto box = layout.controls[index(tool)][part];
             if (PtInRect(&box, point)) return {tool, static_cast<ToolPart>(part)};
@@ -193,15 +258,28 @@ void Editor::openTool(Tool tool, bool replace) {
         focusToolInput(ToolField::query);
         const auto input = toolInputs_[static_cast<std::size_t>(ToolField::query)];
         SendMessageW(input, EM_SETSEL, 0, -1);
-    } else loadSymbols();
+    } else {
+        if (tool == Tool::symbols) loadSymbols();
+        const auto layout = toolbarLayout();
+        const auto panel = layout.panels[index(tool)];
+        if (layout.columnScroll.limit && panel.top < layout.panelViewport.top)
+            setPanelScroll(layout.columnScroll.offset + panel.top - layout.panelViewport.top);
+        else if (layout.columnScroll.limit && panel.bottom > layout.panelViewport.bottom)
+            setPanelScroll(layout.columnScroll.offset + std::min(panel.top - layout.panelViewport.top,
+                panel.bottom - layout.panelViewport.bottom));
+    }
     repaintGutter();
     refreshToolbar();
 }
 
 void Editor::closeTool(Tool tool) {
-    if (activeToolInput_ && ((*activeToolInput_ == ToolField::symbolFilter) == (tool == Tool::symbols)))
+    if (tool != Tool::debug && activeToolInput_ && ((*activeToolInput_ == ToolField::symbolFilter) == (tool == Tool::symbols)))
         releaseToolInput(true);
     tools_[index(tool)] = {};
+    if (tool == Tool::debug && debugLog_) {
+        if (GetFocus() == debugLog_) SetFocus(edit_);
+        ShowWindow(debugLog_, SW_HIDE);
+    }
     if (tool == Tool::find) symbolInsertionTarget_ = nullptr;
     repaintGutter();
     refreshToolbar();
@@ -217,16 +295,13 @@ void Editor::refreshToolbar() {
         if (IsRectEmpty(&rect)) releaseToolInput(true);
         else {
             const auto input = toolInputs_[n];
-            RECT existing{};
-            GetWindowRect(input, &existing);
-            MapWindowPoints(nullptr, workspace_, reinterpret_cast<POINT*>(&existing), 2);
-            if (!EqualRect(&rect, &existing))
-                SetWindowPos(input, HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                    SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            placeToolEdit(input, rect, layout);
             if (SendMessageW(input, WM_GETFONT, 0, 0) != reinterpret_cast<LRESULT>(toolFont_))
                 SendMessageW(input, WM_SETFONT, reinterpret_cast<WPARAM>(toolFont_), TRUE);
         }
     }
+    panelScroll_ = layout.columnScroll.offset;
+    refreshDebugLog(layout);
     symbolTop_ = std::clamp(symbolTop_, 0, symbolScrollLimit(layout));
     const bool initializeTips = !toolTips_;
     const auto tip = [&](UINT_PTR id, RECT rect, const wchar_t* text) {
@@ -246,23 +321,28 @@ void Editor::refreshToolbar() {
     if (toolTips_) {
         for (const auto tool : settings_.toolbar.order) {
             const auto base = 1 + index(tool) * 20;
-            tip(base, layout.buttons[index(tool)], toolNames[index(tool)]);
-            tip(base + 1, toolControl(layout, tool, ToolPart::pin), L"Pin panel");
-            tip(base + 2, toolControl(layout, tool, ToolPart::retract), L"Retract panel");
+            tip(base, layout.buttonHits[index(tool)], toolNames[index(tool)]);
+            tip(base + 1, panelClip(layout, toolControl(layout, tool, ToolPart::pin)), L"Pin panel");
+            tip(base + 2, panelClip(layout, toolControl(layout, tool, ToolPart::retract)), L"Retract panel");
         }
         for (const auto& [id, part, title] : {
             std::tuple{4u, ToolPart::previous, L"Find previous"}, std::tuple{5u, ToolPart::next, L"Find next"},
             std::tuple{6u, ToolPart::matchCase, L"Match case"}, std::tuple{7u, ToolPart::expandReplace, L"Show or hide Replace"}})
-            tip(id, toolControl(layout, Tool::find, part), title);
-        tip(24, toolControl(layout, Tool::symbols, ToolPart::clearFilter), L"Clear symbol filter");
-        tip(25, toolControl(layout, Tool::symbols, ToolPart::symbolPreview), L"Insert selected symbol");
-        tip(41, layout.handle, L"Drag to move toolbar");
+            tip(id, panelClip(layout, toolControl(layout, Tool::find, part)), title);
+        tip(24, panelClip(layout, toolControl(layout, Tool::symbols, ToolPart::clearFilter)), L"Clear symbol filter");
+        tip(25, panelClip(layout, toolControl(layout, Tool::symbols, ToolPart::symbolPreview)), L"Insert selected symbol");
+        tip(44, panelClip(layout, toolControl(layout, Tool::debug, ToolPart::debugOptions)), L"Debug options");
+        tip(61, layout.handleHit, L"Drag to move toolbar");
     }
     if (!IsRectEmpty(&layout.handle)) InvalidateRect(workspace_, &layout.handle, FALSE);
     for (const auto& bounds : layout.buttons)
         if (!IsRectEmpty(&bounds)) InvalidateRect(workspace_, &bounds, FALSE);
-    for (const auto& bounds : layout.panels)
-        if (!IsRectEmpty(&bounds)) InvalidateRect(workspace_, &bounds, FALSE);
+    for (const auto bounds : layout.panels) {
+        const auto visible = panelClip(layout, bounds);
+        if (!IsRectEmpty(&visible)) InvalidateRect(workspace_, &visible, FALSE);
+    }
+    const auto& thumb = layout.columnScroll.thumb;
+    if (!IsRectEmpty(&thumb)) InvalidateRect(workspace_, &thumb, FALSE);
 }
 
 void Editor::toolbarTick() {
@@ -274,16 +354,25 @@ void Editor::toolbarTick() {
         releaseToolInput(false);
         refreshToolbar();
     }
-    if (toolbarPointer_ && toolbarPointer_->x == pointer.x && toolbarPointer_->y == pointer.y) return;
+    if (debugLog_ && IsWindowVisible(debugLog_) && GetFocus() != debugLog_) {
+        ShowWindow(debugLog_, SW_HIDE);
+        repaintGutter();
+    }
+    const bool pointerMoved = !toolbarPointer_ || toolbarPointer_->x != pointer.x || toolbarPointer_->y != pointer.y;
+    const bool debugOpen = tools_[index(Tool::debug)].open;
+    if (!pointerMoved && !debugOpen) return;
     const auto layout = toolbarLayout();
+    if (debugOpen) refreshDebugLog(layout);
+    if (!pointerMoved) return;
     const auto radius = interfaceFadeRadius();
     const auto affected = [&](RECT rect) {
         return !IsRectEmpty(&rect) && (proximity(rect, pointer, radius) > 0.0 ||
             (toolbarPointer_ && proximity(rect, *toolbarPointer_, radius) > 0.0));
     };
     if (affected(layout.handle)) InvalidateRect(workspace_, &layout.handle, FALSE);
+    if (affected(layout.columnScroll.thumb)) InvalidateRect(workspace_, &layout.columnScroll.thumb, FALSE);
     for (const auto tool : settings_.toolbar.order) {
-        const auto& rect = layout.panels[index(tool)];
+        const auto rect = panelClip(layout, layout.panels[index(tool)]);
         const auto& button = layout.buttons[index(tool)];
         if (affected(rect)) InvalidateRect(workspace_, &rect, FALSE);
         if (!IsRectEmpty(&button) && (affected(button) || affected(rect))) InvalidateRect(workspace_, &button, FALSE);
@@ -293,7 +382,16 @@ void Editor::toolbarTick() {
 
 void Editor::focusToolInput(ToolField field) {
     const auto n = static_cast<std::size_t>(field);
-    const auto layout = toolbarLayout();
+    auto layout = toolbarLayout();
+    if (layout.columnScroll.limit && !IsRectEmpty(&layout.fields[n])) {
+        const auto& fieldBox = layout.fields[n];
+        const auto delta = fieldBox.top < layout.panelViewport.top ? fieldBox.top - layout.panelViewport.top :
+            std::max<LONG>(0, fieldBox.bottom - layout.panelViewport.bottom);
+        if (delta) {
+            setPanelScroll(layout.columnScroll.offset + delta);
+            layout = toolbarLayout();
+        }
+    }
     const auto box = inset(layout.fields[n], layout.unit(2));
     updateToolFonts(layout);
     if (IsRectEmpty(&box)) return;
@@ -308,11 +406,13 @@ void Editor::focusToolInput(ToolField field) {
         SendMessageW(input, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cues[n]));
         SendMessageW(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(layout.unit(3), layout.unit(3)));
         SendMessageW(input, EM_SETLIMITTEXT, 32767, 0);
+        SetWindowSubclass(input, toolEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
     activeToolInput_ = field;
     if (field != ToolField::symbolFilter) symbolInsertionTarget_ = input;
     SendMessageW(input, WM_SETFONT, reinterpret_cast<WPARAM>(toolFont_), FALSE);
-    SetWindowPos(input, HWND_TOP, box.left, box.top, box.right - box.left, box.bottom - box.top, SWP_SHOWWINDOW);
+    placeToolEdit(input, box, layout);
+    ShowWindow(input, SW_SHOWNA);
     SetFocus(input);
     if (field == ToolField::symbolFilter) symbolInsertionTarget_ = previousTarget;
     refreshToolbar();
@@ -327,9 +427,10 @@ void Editor::releaseToolInput(bool returnFocus) {
 }
 
 bool Editor::toolInputMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) {
-    if (message == WM_CTLCOLOREDIT) {
+    if (message == WM_CTLCOLOREDIT || message == WM_CTLCOLORSTATIC) {
         const auto input = reinterpret_cast<HWND>(lParam);
-        if (std::find(toolInputs_.begin(), toolInputs_.end(), input) == toolInputs_.end()) return false;
+        if (!input || (input != debugLog_ && std::find(toolInputs_.begin(), toolInputs_.end(), input) == toolInputs_.end()))
+            return false;
         const auto dc = reinterpret_cast<HDC>(wParam);
         SetTextColor(dc, palette().ink);
         SetBkColor(dc, palette().canvas);
@@ -404,8 +505,33 @@ bool Editor::toolbarPress(POINT point) {
         break;
     case ToolPart::handle: {
         const auto layout = toolbarLayout();
-        toolbarGrab_ = point.y - layout.handle.top;
+        toolbarGrab_ = ToolbarGrab{point, point.y - layout.handle.top};
         SetCapture(workspace_);
+        break;
+    }
+    case ToolPart::columnScroll: {
+        const auto bar = toolbarLayout().columnScroll;
+        panelScrollGrab_ = PtInRect(&bar.thumb, point) ? point.y - bar.thumb.top : (bar.thumb.bottom - bar.thumb.top) / 2;
+        SetCapture(workspace_);
+        movePanelScroll(point);
+        break;
+    }
+    case ToolPart::debugOptions: debugOptions(toolControl(toolbarLayout(), Tool::debug, ToolPart::debugOptions)); break;
+    case ToolPart::debugLog: {
+        if (!debugLog_) {
+            debugLog_ = CreateWindowExW(0, L"EDIT", debugLogText_.c_str(),
+                WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, 0, 0, 0,
+                workspace_, nullptr, instance_, nullptr);
+            if (!debugLog_) break;
+            SetWindowSubclass(debugLog_, toolEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
+        }
+        releaseToolInput(false);
+        SetWindowTextW(debugLog_, debugLogText_.c_str());
+        SetFocus(workspace_);
+        const auto layout = toolbarLayout();
+        placeToolEdit(debugLog_, layout.debugLog, layout);
+        ShowWindow(debugLog_, SW_SHOWNA);
+        SetFocus(debugLog_);
         break;
     }
     case ToolPart::clearFilter: {
@@ -456,10 +582,18 @@ void Editor::updateToolFonts(const ToolLayout& layout) {
 }
 
 bool Editor::toolbarMove(POINT point) {
+    if (panelScrollGrab_) {
+        movePanelScroll(point);
+        return true;
+    }
     if (toolbarGrab_) {
+        auto& grab = *toolbarGrab_;
+        if (!grab.moved && std::abs(point.y - grab.origin.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi_)) return true;
+        grab.moved = true;
+        SetCursor(grabbingCursor_);
         const auto layout = toolbarLayout();
         if (layout.railTravel)
-            settings_.toolbar.offset = std::clamp(MulDiv(point.y - *toolbarGrab_ - layout.railStart, 1000, layout.railTravel), 0, 1000);
+            settings_.toolbar.offset = std::clamp(MulDiv(point.y - grab.anchor - layout.railStart, 1000, layout.railTravel), 0, 1000);
         repaintGutter();
         refreshToolbar();
         return true;
@@ -479,11 +613,14 @@ bool Editor::toolbarMove(POINT point) {
 }
 
 bool Editor::toolbarRelease(POINT point) {
-    if (toolbarGrab_) {
+    if (panelScrollGrab_ || toolbarGrab_) {
         toolbarMove(point);
+        const bool moved = toolbarGrab_ && toolbarGrab_->moved;
+        panelScrollGrab_.reset();
         toolbarGrab_.reset();
         if (GetCapture() == workspace_) ReleaseCapture();
-        saveSettings();
+        if (moved) saveSettings();
+        repaintGutter();
         return true;
     }
     if (!symbolPress_) return false;
@@ -512,12 +649,14 @@ bool Editor::toolbarDoubleClick(POINT point) {
 std::optional<Editor::ToolField> Editor::toolFieldAt(POINT point) const {
     const auto layout = toolbarLayout();
     for (std::size_t n = 0; n < layout.fields.size(); ++n)
-        if (PtInRect(&layout.fields[n], point)) return static_cast<ToolField>(n);
+        if (const auto box = panelClip(layout, layout.fields[n]); PtInRect(&box, point))
+            return static_cast<ToolField>(n);
     return {};
 }
 
 double Editor::panelFade(Tool tool, RECT bounds, POINT pointer) const {
-    const auto active = activeToolInput_ && ((*activeToolInput_ == ToolField::symbolFilter) == (tool == Tool::symbols));
+    const auto active = tool == Tool::debug ? debugLog_ && GetFocus() == debugLog_ :
+        activeToolInput_ && ((*activeToolInput_ == ToolField::symbolFilter) == (tool == Tool::symbols));
     return tools_[index(tool)].pinned || active ? 1.0 : proximity(bounds, pointer, interfaceFadeRadius());
 }
 
@@ -543,7 +682,7 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
     if (part == ToolPart::button && tool == Tool::find) {
         Ellipse(dc, x + d(-6), y + d(-6), x + d(4), y + d(4));
         line(2, 2, 7, 7);
-    } else if (part == ToolPart::button) {
+    } else if (part == ToolPart::button && tool == Tool::symbols) {
         constexpr POINT omega[]{{-4, 5}, {-3, 5}, {-4, 3}, {-5, 2}, {-9, -3}, {-5, -8}, {0, -8},
             {5, -8}, {9, -3}, {5, 2}, {4, 3}, {3, 5}, {4, 5}};
         POINT shape[std::size(omega)]{};
@@ -552,6 +691,21 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
         PolyBezier(dc, shape, static_cast<DWORD>(std::size(shape)));
         line(-7, 6, -3, 6);
         line(4, 6, 8, 6);
+    } else if (part == ToolPart::button) {
+        line(-4, -4, -7, 0);
+        line(-7, 0, -4, 4);
+        line(4, -4, 7, 0);
+        line(7, 0, 4, 4);
+        line(2, -6, -2, 6);
+    } else if (part == ToolPart::debugOptions) {
+        Ellipse(dc, x + d(-5), y + d(-5), x + d(6), y + d(6));
+        Ellipse(dc, x + d(-2), y + d(-2), x + d(3), y + d(3));
+        for (const int side : {-1, 1}) {
+            line(0, side * 4, 0, side * 7);
+            line(side * 4, 0, side * 7, 0);
+            line(side * 3, 3, side * 5, 5);
+            line(side * 3, -3, side * 5, -5);
+        }
     } else if (part == ToolPart::pin) {
         line(-3, -4, 4, -4);
         line(-2, -4, -2, 0);
@@ -605,24 +759,31 @@ void Editor::drawToolbar(HDC dc) {
             BLENDFUNCTION{AC_SRC_OVER, 0, opacity, 0});
     };
     for (const auto tool : settings_.toolbar.order) {
-        const auto panel = layout.panels[index(tool)];
+        const auto panel = panelClip(layout, layout.panels[index(tool)]);
         if (IsRectEmpty(&panel)) continue;
         const auto fade = panelFade(tool, panel, pointer);
         draw(panel, fade * settings_.chromeOpacityPercent / 100.0,
             [&](HDC surface) { fill(surface, panel, colors.chrome); });
         draw(panel, fade, [&](HDC surface) { drawToolPanel(surface, layout, tool, pointer); });
     }
+    const auto& scroll = layout.columnScroll;
+    if (scroll.limit)
+        fill(dc, scroll.thumb, panelScrollGrab_ || PtInRect(&scroll.track, pointer) ? colors.accent : colors.muted);
     const auto handle = layout.handle;
-    draw(handle, toolbarGrab_ ? 1.0 : proximity(handle, pointer, radius), [&](HDC surface) {
-        drawToolGlyph(surface, handle, ToolPart::handle, Tool::find,
-            toolbarGrab_ || PtInRect(&handle, pointer) ? colors.accent : colors.muted);
+    const bool handleHot = toolbarGrab_ || PtInRect(&layout.handleHit, pointer);
+    draw(handle, handleHot ? 1.0 : proximity(layout.handleHit, pointer, radius), [&](HDC surface) {
+        if (handleHot) roundRect(surface, inset(handle, scale(1)), scale(7), colors.hover);
+        drawToolGlyph(surface, handle, ToolPart::handle, Tool::find, handleHot ? colors.accent : colors.muted);
     });
     for (const auto tool : settings_.toolbar.order) {
         const auto rect = layout.buttons[index(tool)];
         const auto panel = layout.panels[index(tool)];
         const auto open = tools_[index(tool)].open && !IsRectEmpty(&panel);
-        const bool hot = PtInRect(&rect, pointer);
-        draw(rect, open ? panelFade(tool, panel, pointer) : proximity(rect, pointer, radius), [&](HDC surface) {
+        const auto hit = layout.buttonHits[index(tool)];
+        const bool hot = PtInRect(&hit, pointer);
+        const auto visible = panelClip(layout, panel);
+        draw(rect, hot ? 1.0 : open ? panelFade(tool, IsRectEmpty(&visible) ? panel : visible, pointer) :
+            proximity(hit, pointer, radius), [&](HDC surface) {
             if (hot || open) {
                 const auto active = RGB((GetRValue(colors.canvas) + GetRValue(colors.line)) / 2,
                     (GetGValue(colors.canvas) + GetGValue(colors.line)) / 2,
@@ -677,12 +838,20 @@ void Editor::drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT po
             button(ToolPart::replaceOne, L"Replace current");
             button(ToolPart::replaceAll, L"Replace all");
         }
-    } else {
+    } else if (tool == Tool::symbols) {
         const auto clear = toolControl(layout, tool, ToolPart::clearFilter);
         if (!IsRectEmpty(&clear)) fill(dc, clear, colors.canvas);
         field(ToolField::symbolFilter, L"Filter by name");
         button(ToolPart::clearFilter);
         drawSymbolGrid(dc, layout, pointer);
+    } else {
+        fill(dc, layout.debugLog, colors.canvas);
+        if (!debugLog_ || !IsWindowVisible(debugLog_)) {
+            auto box = inset(layout.debugLog, u(4));
+            SetTextColor(dc, colors.ink);
+            DrawTextW(dc, debugLogText_.c_str(), -1, &box, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
+        }
+        button(ToolPart::debugOptions);
     }
 }
 } // namespace slate

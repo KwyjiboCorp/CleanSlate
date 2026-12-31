@@ -78,11 +78,11 @@ struct AnalysisPreset {
     bool operator==(const AnalysisPreset&) const = default;
 };
 
-enum class Tool : std::size_t { find, symbols, count };
+enum class Tool : std::size_t { find, symbols, debug, count };
 inline constexpr auto toolCount = static_cast<std::size_t>(Tool::count);
 inline constexpr std::size_t index(Tool tool) { return static_cast<std::size_t>(tool); }
-inline constexpr std::array toolNames{L"Find/Replace", L"Insert symbol"};
-inline constexpr std::array toolKeys{L"FindReplace", L"InsertSymbol"};
+inline constexpr std::array toolNames{L"Find/Replace", L"Insert symbol", L"Debug"};
+inline constexpr std::array toolKeys{L"FindReplace", L"InsertSymbol", L"Debug"};
 static_assert(toolNames.size() == toolCount && toolKeys.size() == toolCount);
 
 enum class ToolbarPosition { followWrapping, workspaceEdge };
@@ -110,6 +110,8 @@ struct Settings {
     bool paged{};
     bool wrap{true};
     bool plainPageBreaks{};
+    bool preserveInlineTabs{};
+    bool preserveNewlineTabs{true};
     SoftBreakSpace softBreakSpace{SoftBreakSpace::nonBreaking};
     CountVisibility formattingSigns{CountVisibility::hidden};
     int wrapColumns{};
