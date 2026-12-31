@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <functional>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -28,9 +29,9 @@ HWND addDialogControl(HWND dialog, const wchar_t* type, const wchar_t* value, DW
     return controlWindow;
 }
 
-enum class SettingsPage { appearance, workspace, structure, editing, toolbar, shortcuts, count };
+enum class SettingsPage { appearance, workspace, structure, editing, toolbar, shortcuts, theme, count };
 
-constexpr std::array pageNames{L"Appearance", L"Workspace", L"Structure", L"Editing", L"Toolbar", L"Shortcuts"};
+constexpr std::array pageNames{L"Appearance", L"Workspace", L"Structure", L"Editing", L"Toolbar", L"Shortcuts", L"Theme"};
 static_assert(pageNames.size() == static_cast<std::size_t>(SettingsPage::count));
 
 struct SettingsDraft {
@@ -39,7 +40,12 @@ struct SettingsDraft {
     StructureAnalysis unsaved;
     bool filling{};
     ToolbarSettings toolbar;
-    const Palette* colors;
+    Palette dialogPalette{};
+    const Palette* colors{&dialogPalette};
+    std::array<ThemeSettings, 2> themes{};
+    Palette swatches{};
+    std::size_t themeIndex{};
+    bool previewVisited{};
     SettingsPage page{SettingsPage::appearance};
     HBRUSH canvasBrush{}, chromeBrush{};
     HFONT headingFont{}, sectionFont{};
@@ -144,11 +150,13 @@ LRESULT CALLBACK toolbarListProc(HWND list, UINT message, WPARAM wParam, LPARAM 
 
 void initializeToolbarSettings(HWND dialog, SettingsDraft& draft) {
     const auto placement = GetDlgItem(dialog, IDC_TOOLBAR_POSITION);
+    SendMessageW(placement, CB_RESETCONTENT, 0, 0);
     for (const auto text : {L"Follow wrapping line", L"Workspace edge"})
         SendMessageW(placement, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     SendMessageW(placement, CB_SETCURSEL, static_cast<WPARAM>(draft.toolbar.position), 0);
     CheckDlgButton(dialog, IDC_TOOLBAR_OUTLINES, draft.toolbar.outlined ? BST_CHECKED : BST_UNCHECKED);
     const auto list = GetDlgItem(dialog, IDC_TOOLBAR_LIST);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
     SendMessageW(list, LB_SETITEMHEIGHT, 0, MulDiv(34, GetDpiForWindow(dialog), 96));
     for (const auto tool : draft.toolbar.order)
         SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(toolNames[index(tool)]));
@@ -184,32 +192,7 @@ void drawToolbarSettings(const DRAWITEMSTRUCT& item, const SettingsDraft& draft)
     if (item.itemState & ODS_FOCUS) DrawFocusRect(item.hDC, &item.rcItem);
 }
 
-INT_PTR CALLBACK presetNameProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_INITDIALOG) {
-        const auto name = reinterpret_cast<std::wstring*>(lParam);
-        SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(name));
-        SetDlgItemTextW(dialog, IDC_PRESET_NAME, name->c_str());
-        SendDlgItemMessageW(dialog, IDC_PRESET_NAME, EM_SETLIMITTEXT, 80, 0);
-        return TRUE;
-    }
-    if (message != WM_COMMAND) return FALSE;
-    if (LOWORD(wParam) == IDCANCEL) EndDialog(dialog, IDCANCEL);
-    else if (LOWORD(wParam) == IDOK) {
-        wchar_t value[81]{};
-        GetDlgItemTextW(dialog, IDC_PRESET_NAME, value, 81);
-        std::wstring name(value);
-        const auto first = name.find_first_not_of(L" \t");
-        if (first == std::wstring::npos) return TRUE;
-        name = name.substr(first, name.find_last_not_of(L" \t") - first + 1);
-        if (CompareStringOrdinal(name.c_str(), -1, L"(custom)", -1, TRUE) == CSTR_EQUAL) {
-            MessageBoxW(dialog, L"Choose a different name for the preset.", L"Preset name", MB_OK | MB_ICONWARNING);
-            return TRUE;
-        }
-        *reinterpret_cast<std::wstring*>(GetWindowLongPtrW(dialog, DWLP_USER)) = std::move(name);
-        EndDialog(dialog, IDOK);
-    } else return FALSE;
-    return TRUE;
-}
+struct PresetNameDraft { Editor* editor; const Palette* colors; std::wstring& name; };
 
 void updatePresetButtons(HWND dialog, const SettingsDraft& draft) {
     const auto index = SendDlgItemMessageW(dialog, IDC_ANALYSIS_PRESET, CB_GETCURSEL, 0, 0);
@@ -294,40 +277,92 @@ std::optional<StructureAnalysis> readAnalysis(HWND page, int& invalid) {
     return invalid ? std::nullopt : std::optional{result};
 }
 
-void initializeBehavior(HWND dialog, const Settings& settings, SettingsDraft& draft) {
-    draft.filling = true;
-    const auto chosen = std::find_if(draft.presets.begin(), draft.presets.end(), [&](const AnalysisPreset& preset) {
-        return preset.name == settings.analysisPreset && preset.rules == settings.analysis;
-    });
-    fillPresets(dialog, draft, static_cast<std::size_t>(chosen - draft.presets.begin()));
-    showAnalysis(dialog, settings.analysis);
-    CheckDlgButton(dialog, IDC_COMBINE_PARTIAL, settings.workflow.combinePartial ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_SMART_MERGE, settings.workflow.smartMerge ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_MIN_WINDOWED_MARGIN, settings.minimumWindowedMargin ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_SELECT_PARENT, settings.workflow.selectParentOnDoubleClick ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_MERGE_HYPHENATED, settings.workflow.mergeHyphenatedBreaks ? BST_CHECKED : BST_UNCHECKED);
-    EnableWindow(GetDlgItem(dialog, IDC_MERGE_HYPHENATED), settings.workflow.smartMerge);
-    CheckDlgButton(dialog, IDC_HIDDEN_BLOCK, settings.workflow.hiddenBlock ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_HIDDEN_INFO, settings.workflow.hiddenInfo ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_HIERARCHY_SCORE, static_cast<UINT>(settings.hierarchyScore));
-    CheckDlgButton(dialog, IDC_PLAIN_PAGE_BREAKS, settings.plainPageBreaks ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_PRESERVE_INLINE_TABS, settings.preserveInlineTabs ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_PRESERVE_NEWLINE_TABS, settings.preserveNewlineTabs ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dialog, IDC_FORMATTING_SIGNS, static_cast<UINT>(settings.formattingSigns));
-    const auto space = GetDlgItem(dialog, IDC_SOFT_BREAK_SPACE);
-    for (const auto label : {L"Non-breaking space", L"Zero-width space", L"Regular space"})
-        SendMessageW(space, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
-    SendMessageW(space, CB_SETCURSEL, static_cast<WPARAM>(settings.softBreakSpace), 0);
-    SetDlgItemInt(dialog, IDC_DRAG_COLLAPSE, settings.workflow.dragCollapsePercent, FALSE);
-    draft.filling = false;
+void loadSettingsPage(HWND dialog, SettingsDraft& draft, SettingsPage page, const Settings& settings) {
+    const auto set = [&](int id, bool enabled) { CheckDlgButton(dialog, id, enabled ? BST_CHECKED : BST_UNCHECKED); };
+    const auto select = [&](int id, auto option) {
+        SendDlgItemMessageW(dialog, id, CB_SETCURSEL, static_cast<WPARAM>(option), 0);
+    };
+    const auto decimal = [&](int id, double value) {
+        auto text = std::to_wstring(value);
+        text.erase(text.find_last_not_of(L'0') + 1);
+        if (text.back() == L'.') text.pop_back();
+        SetDlgItemTextW(dialog, id, text.c_str());
+    };
+    switch (page) {
+    case SettingsPage::appearance:
+        select(IDC_THEME, settings.systemTheme ? 2 : settings.dark ? 1 : 0);
+        select(IDC_HEADER, settings.headerAnimation);
+        SetDlgItemInt(dialog, IDC_FADE_RADIUS, settings.fadeRadius, FALSE);
+        decimal(IDC_CHROME_DELAY, settings.chromeDelayMs / 1000.0);
+        decimal(IDC_CHROME_FADE, settings.chromeFadeMs / 1000.0);
+        decimal(IDC_CHROME_OPACITY, settings.chromeOpacityPercent / 100.0);
+        SetDlgItemInt(dialog, IDC_BUSY_SIZE, settings.busyCursor.size, TRUE);
+        decimal(IDC_BUSY_PERIOD, settings.busyCursor.periodMs / 1000.0);
+        SetDlgItemInt(dialog, IDC_BUSY_X, settings.busyCursor.x, TRUE);
+        SetDlgItemInt(dialog, IDC_BUSY_Y, settings.busyCursor.y, TRUE);
+        set(IDC_HIDE_HEADER, settings.hideHeader);
+        set(IDC_HIDE_STATUS, settings.hideStatus);
+        set(IDC_CLEAN_MAXIMIZE, settings.cleanOnMaximize);
+        set(IDC_DEFAULT_CLEAN, settings.defaultClean);
+        break;
+    case SettingsPage::workspace:
+        set(IDC_WRAP, settings.wrap);
+        set(IDC_SHOW_HANDLES, settings.showHandles);
+        set(IDC_MIN_WINDOWED_MARGIN, settings.minimumWindowedMargin);
+        set(IDC_HIDDEN_BLOCK, settings.workflow.hiddenBlock);
+        set(IDC_HIDDEN_INFO, settings.workflow.hiddenInfo);
+        set(IDC_EDITED_PARAGRAPHS, settings.workflow.changedParagraphs);
+        set(IDC_PLAIN_PAGE_BREAKS, settings.plainPageBreaks);
+        SetDlgItemInt(dialog, IDC_WRAP_PADDING, settings.wrapPadding, FALSE);
+        SetDlgItemInt(dialog, IDC_PAGE_PADDING, settings.pagePadding, FALSE);
+        CheckDlgButton(dialog, IDC_HIERARCHY_SCORE, static_cast<UINT>(settings.hierarchyScore));
+        for (std::size_t i = 0; i < selectionCount; ++i)
+            CheckDlgButton(dialog, IDC_COUNT_CHARACTERS + static_cast<int>(i), static_cast<UINT>(settings.selectionCounts[i]));
+        break;
+    case SettingsPage::structure: {
+        const auto chosen = std::find_if(draft.presets.begin(), draft.presets.end(), [&](const AnalysisPreset& preset) {
+            return preset.name == settings.analysisPreset && preset.rules == settings.analysis;
+        });
+        draft.filling = true;
+        draft.unsaved = settings.analysis;
+        fillPresets(dialog, draft, static_cast<std::size_t>(chosen - draft.presets.begin()));
+        showAnalysis(dialog, settings.analysis);
+        draft.filling = false;
+        break;
+    }
+    case SettingsPage::editing:
+        set(IDC_COMBINE_PARTIAL, settings.workflow.combinePartial);
+        set(IDC_SMART_MERGE, settings.workflow.smartMerge);
+        set(IDC_SELECT_PARENT, settings.workflow.selectParentOnDoubleClick);
+        set(IDC_MERGE_HYPHENATED, settings.workflow.mergeHyphenatedBreaks);
+        EnableWindow(GetDlgItem(dialog, IDC_MERGE_HYPHENATED), settings.workflow.smartMerge);
+        set(IDC_PRESERVE_INLINE_TABS, settings.preserveInlineTabs);
+        set(IDC_PRESERVE_NEWLINE_TABS, settings.preserveNewlineTabs);
+        CheckDlgButton(dialog, IDC_FORMATTING_SIGNS, static_cast<UINT>(settings.formattingSigns));
+        select(IDC_SOFT_BREAK_SPACE, settings.softBreakSpace);
+        SetDlgItemInt(dialog, IDC_DRAG_COLLAPSE, settings.workflow.dragCollapsePercent, FALSE);
+        break;
+    case SettingsPage::toolbar:
+        draft.toolbar = settings.toolbar;
+        initializeToolbarSettings(dialog, draft);
+        break;
+    case SettingsPage::shortcuts:
+        for (std::size_t i = 0; i < commands.size(); ++i)
+            if (commands[i].configurable)
+                SetDlgItemTextW(dialog, IDC_KEYS_FIRST + static_cast<int>(i), chordName(settings.keys[i]).c_str());
+        break;
+    case SettingsPage::theme: case SettingsPage::count: break;
+    }
 }
 
 SettingsPage settingsPage(int id) {
+    if ((id >= IDC_THEME_VARIANT && id < IDC_THEME_VALUE_FIRST + 3) ||
+        (id >= IDC_THEME_SWATCH_FIRST && id < IDC_THEME_SWATCH_FIRST + static_cast<int>(themeColors.size())))
+        return SettingsPage::theme;
     if (id >= IDC_APPEARANCE_LABEL_FIRST && id < IDC_SHORTCUT_LABEL_FIRST + 20)
         return static_cast<SettingsPage>((id - IDC_APPEARANCE_LABEL_FIRST) / 20);
     if ((id >= IDC_KEYS_FIRST && id < IDC_KEYS_FIRST + static_cast<int>(actionCount)) ||
-        (id >= IDC_KEY_LABEL_FIRST && id < IDC_KEY_LABEL_FIRST + static_cast<int>(actionCount)) || id == IDC_RESET_KEYS)
+        (id >= IDC_KEY_LABEL_FIRST && id < IDC_KEY_LABEL_FIRST + static_cast<int>(actionCount)))
         return SettingsPage::shortcuts;
     if (id >= IDC_TOOLBAR_POSITION && id <= IDC_TOOLBAR_OUTLINES) return SettingsPage::toolbar;
     if ((id >= IDC_ANALYSIS_PRESET && id <= IDC_CAP_ENABLED) ||
@@ -356,7 +391,7 @@ void displaySettingsPage(HWND dialog, SettingsDraft& draft, SettingsPage page) {
     SendDlgItemMessageW(dialog, IDC_SETTINGS_TAB, LB_SETCURSEL, static_cast<WPARAM>(page), 0);
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         auto id = GetDlgCtrlID(child);
-        if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL) continue;
+        if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL || id == IDC_RESTORE_PAGE) continue;
         if (id >= IDC_GENERAL_SPIN_FIRST && id < IDC_DOC_SPIN_FIRST + 24) {
             const auto buddy = reinterpret_cast<HWND>(SendMessageW(child, UDM_GETBUDDY, 0, 0));
             if (buddy) id = GetDlgCtrlID(buddy);
@@ -389,14 +424,14 @@ void settingsCheck(HDC dc, RECT box, LRESULT state, const Palette& colors, bool 
 
 LRESULT CALLBACK settingsButtonProc(HWND button, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
     const auto& colors = *reinterpret_cast<const Palette*>(data);
-    if (message == WM_PAINT) {
+    const auto kind = GetWindowLongPtrW(button, GWL_STYLE) & BS_TYPEMASK;
+    if (message == WM_PAINT && kind != BS_OWNERDRAW) {
         PAINTSTRUCT ps{};
         const auto dc = BeginPaint(button, &ps);
         RECT box{};
         GetClientRect(button, &box);
         const auto dpi = GetDpiForWindow(button);
         const auto unit = [&](int px) { return MulDiv(px, dpi, 96); };
-        const auto kind = GetWindowLongPtrW(button, GWL_STYLE) & BS_TYPEMASK;
         const auto check = kind == BS_CHECKBOX || kind == BS_AUTOCHECKBOX || kind == BS_3STATE || kind == BS_AUTO3STATE;
         const auto enabled = IsWindowEnabled(button) != FALSE;
         const auto pressed = (SendMessageW(button, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0;
@@ -514,6 +549,14 @@ void settingsIcon(HDC dc, SettingsPage page, int x, int y, int size, COLORREF in
         }
         line(5, 11, 12, 11);
         break;
+    case SettingsPage::theme:
+        line(1, 8, 8, 1);
+        line(8, 1, 15, 8);
+        line(15, 8, 8, 15);
+        line(8, 15, 1, 8);
+        line(1, 8, 15, 8);
+        line(8, 1, 8, 15);
+        break;
     case SettingsPage::count:
         break;
     }
@@ -585,9 +628,12 @@ void paintSettings(HWND dialog, const SettingsDraft& draft) {
         card(114, 122, 355, 150, L"Visible tools");
         break;
     case SettingsPage::shortcuts:
-        card(114, 56, 175, 189, L"Document");
-        card(296, 56, 173, 189, L"Navigation and tools");
-        card(114, 247, 355, 25, L"");
+        card(114, 56, 175, 216, L"Document");
+        card(296, 56, 173, 216, L"Navigation and tools");
+        break;
+    case SettingsPage::theme:
+        card(114, 44, 355, 168, L"Interface colors");
+        card(114, 219, 355, 53, L"");
         break;
     case SettingsPage::count:
         break;
@@ -609,6 +655,170 @@ void drawSettingsCombo(const DRAWITEMSTRUCT& item, const SettingsDraft& draft) {
     box.left += MulDiv(5, GetDpiForWindow(item.hwndItem), 96);
     settingsLabel(item.hDC, text.c_str(), box, hot ? colors.accent : colors.ink);
 }
+enum class SettingsForm : UINT_PTR { combo = 1, stepper, slider };
+
+LRESULT CALLBACK settingsFormProc(HWND input, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
+    const auto kind = static_cast<SettingsForm>(id);
+    const auto& colors = *reinterpret_cast<const Palette*>(data);
+    if (kind == SettingsForm::slider && (message == WM_LBUTTONDOWN ||
+        ((message == WM_MOUSEMOVE || message == WM_LBUTTONUP) && GetCapture() == input))) {
+        if (message == WM_LBUTTONDOWN) {
+            SetFocus(input);
+            SetCapture(input);
+        }
+        RECT channel{};
+        SendMessageW(input, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+        const auto min = static_cast<int>(SendMessageW(input, TBM_GETRANGEMIN, 0, 0));
+        const auto max = static_cast<int>(SendMessageW(input, TBM_GETRANGEMAX, 0, 0));
+        const auto width = channel.right - channel.left;
+        if (width > 0) {
+            const auto x = std::clamp<LONG>(GET_X_LPARAM(lParam), channel.left, channel.right);
+            const auto value = min + MulDiv(x - channel.left, max - min, width);
+            if (value != SendMessageW(input, TBM_GETPOS, 0, 0)) {
+                SendMessageW(input, TBM_SETPOS, TRUE, value);
+                SendMessageW(GetParent(input), WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, value),
+                    reinterpret_cast<LPARAM>(input));
+            }
+        }
+        if (message == WM_LBUTTONUP) ReleaseCapture();
+        return 0;
+    }
+    if (message == WM_ERASEBKGND) return TRUE;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(input, &paint);
+        RECT box{};
+        GetClientRect(input, &box);
+        const auto unit = [&](int px) { return MulDiv(px, GetDpiForWindow(input), 96); };
+        const auto y = box.bottom / 2;
+        const bool active = GetFocus() == input;
+        const bool enabled = IsWindowEnabled(input) != FALSE;
+        const auto ink = enabled ? colors.ink : colors.muted;
+        POINT pointer{};
+        GetCursorPos(&pointer);
+        ScreenToClient(input, &pointer);
+        const bool hot = enabled && PtInRect(&box, pointer);
+        fill(dc, box, colors.chrome);
+        if (kind == SettingsForm::combo) {
+            const bool dropped = SendMessageW(input, CB_GETDROPPEDSTATE, 0, 0) != FALSE;
+            roundRect(dc, box, unit(5), dropped ? colors.selection : hot ? colors.hover : colors.canvas);
+            auto caption = box;
+            caption.left += unit(8);
+            caption.right -= unit(21);
+            const auto selection = SendMessageW(input, CB_GETCURSEL, 0, 0);
+            if (selection != CB_ERR) {
+                const auto length = SendMessageW(input, CB_GETLBTEXTLEN, selection, 0);
+                if (length >= 0) {
+                    std::wstring name(static_cast<std::size_t>(length) + 1, L'\0');
+                    SendMessageW(input, CB_GETLBTEXT, selection, reinterpret_cast<LPARAM>(name.data()));
+                    const auto previous = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(input, WM_GETFONT, 0, 0)));
+                    settingsLabel(dc, name.c_str(), caption, ink);
+                    SelectObject(dc, previous);
+                }
+            }
+            const auto x = box.right - unit(11);
+            const auto sign = dropped ? -1 : 1;
+            stroke(dc, ink, x - unit(4), y - sign * unit(2), x, y + sign * unit(2));
+            stroke(dc, ink, x, y + sign * unit(2), x + unit(5), y - sign * unit(3));
+        } else if (kind == SettingsForm::stepper) {
+            fill(dc, box, hot ? colors.hover : colors.canvas);
+            stroke(dc, colors.line, 0, y, box.right, y);
+            const auto center = box.right / 2;
+            for (const int sign : {-1, 1}) {
+                const auto middle = sign < 0 ? y / 2 : (y + box.bottom) / 2;
+                stroke(dc, ink, center - unit(3), middle - sign, center, middle + sign * unit(2));
+                stroke(dc, ink, center, middle + sign * unit(2), center + unit(4), middle - sign);
+            }
+        } else {
+            RECT channel{};
+            SendMessageW(input, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+            const auto min = static_cast<int>(SendMessageW(input, TBM_GETRANGEMIN, 0, 0));
+            const auto max = static_cast<int>(SendMessageW(input, TBM_GETRANGEMAX, 0, 0));
+            const auto value = static_cast<int>(SendMessageW(input, TBM_GETPOS, 0, 0));
+            const auto x = channel.left + MulDiv(value - min, channel.right - channel.left, std::max(1, max - min));
+            roundRect(dc, {channel.left, y - unit(2), channel.right, y + unit(2)}, unit(4), colors.line);
+            if (x > channel.left)
+                roundRect(dc, {channel.left, y - unit(2), x, y + unit(2)}, unit(4), colors.selection);
+            roundRect(dc, {x - unit(5), y - unit(5), x + unit(5), y + unit(5)}, unit(10),
+                hot || active ? colors.accent : colors.muted);
+        }
+        if (active && kind != SettingsForm::stepper)
+            stroke(dc, colors.accent, unit(5), box.bottom - 1, box.right - unit(5), box.bottom - 1);
+        EndPaint(input, &paint);
+        return 0;
+    }
+    if (message == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
+        TrackMouseEvent(&track);
+    }
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(input, settingsFormProc, id);
+    const auto result = DefSubclassProc(input, message, wParam, lParam);
+    switch (message) {
+    case WM_MOUSEMOVE: case WM_MOUSELEAVE: case WM_ENABLE: case WM_SETFOCUS: case WM_KILLFOCUS:
+    case WM_LBUTTONUP: case WM_LBUTTONDOWN: case WM_KEYUP: case WM_KEYDOWN: case WM_CAPTURECHANGED:
+    case WM_MOUSEWHEEL: case CB_SETCURSEL: case CB_SHOWDROPDOWN: case TBM_SETPOS:
+        InvalidateRect(input, nullptr, FALSE);
+        break;
+    }
+    return result;
+}
+
+void setupSettingsEdit(HWND field) {
+    const auto style = GetWindowLongPtrW(field, GWL_STYLE);
+    const auto extended = GetWindowLongPtrW(field, GWL_EXSTYLE);
+    SetWindowLongPtrW(field, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_BORDER));
+    SetWindowLongPtrW(field, GWL_EXSTYLE, extended & ~static_cast<LONG_PTR>(WS_EX_CLIENTEDGE));
+    SetWindowPos(field, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    const auto pad = MulDiv(5, GetDpiForWindow(field), 96);
+    SendMessageW(field, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(pad, pad));
+}
+
+void showThemeAdjustments(HWND dialog, const ThemeSettings& settings, bool position) {
+    static constexpr std::array names{L"Hue", L"Brightness", L"Contrast"};
+    const std::array values{settings.hue, settings.brightness, settings.contrast};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto suffix = i == 0 ? L"°" : L"%";
+        const auto label = std::wstring(names[i]) + L"   " + (values[i] > 0 ? L"+" : L"") + std::to_wstring(values[i]) + suffix;
+        SetDlgItemTextW(dialog, IDC_THEME_VALUE_FIRST + static_cast<int>(i), label.c_str());
+        if (position) SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST + static_cast<int>(i), TBM_SETPOS, TRUE, values[i]);
+    }
+}
+
+void drawThemeSwatch(const DRAWITEMSTRUCT& item, const SettingsDraft& draft) {
+    const auto& colors = *draft.colors;
+    const auto& field = themeColors[item.CtlID - IDC_THEME_SWATCH_FIRST];
+    auto box = item.rcItem;
+    const auto unit = [&](int px) { return MulDiv(px, GetDpiForWindow(item.hwndItem), 96); };
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    ScreenToClient(item.hwndItem, &pointer);
+    const bool hot = PtInRect(&box, pointer) || (item.itemState & (ODS_SELECTED | ODS_FOCUS)) != 0;
+    roundRect(item.hDC, box, unit(5), hot ? colors.hover : colors.chrome);
+    const RECT chip{box.right - unit(32), box.top + unit(2), box.right - unit(2), box.bottom - unit(2)};
+    roundRect(item.hDC, chip, unit(5), draft.swatches.*field.value);
+    SetDCBrushColor(item.hDC, hot ? colors.accent : colors.line);
+    FrameRect(item.hDC, &chip, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    box.right = chip.left - unit(5);
+    box.left += unit(3);
+    const auto previous = SelectObject(item.hDC, reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0)));
+    settingsLabel(item.hDC, field.name, box, colors.ink);
+    SelectObject(item.hDC, previous);
+}
+
+struct ColorDraft {
+    Editor* editor;
+    const Palette* colors;
+    const wchar_t* name;
+    COLORREF value;
+    std::function<void(COLORREF)> change;
+    bool filling{};
+};
+
+void positionColorSliders(HWND dialog, COLORREF color) {
+    const std::array channels{GetRValue(color), GetGValue(color), GetBValue(color)};
+    for (std::size_t i = 0; i < channels.size(); ++i)
+        SendDlgItemMessageW(dialog, IDC_COLOR_SLIDER_FIRST + static_cast<int>(i), TBM_SETPOS, TRUE, channels[i]);
+}
 } // namespace
 
 INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -622,7 +832,10 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     if (message == WM_INITDIALOG) {
         const auto editor = reinterpret_cast<Editor*>(lParam);
         auto draft = std::unique_ptr<SettingsDraft>(new SettingsDraft{editor, editor->settings_.analysisPresets,
-            editor->settings_.analysis, true, editor->settings_.toolbar, &editor->palette()});
+            editor->settings_.analysis, true, editor->settings_.toolbar});
+        draft->dialogPalette = editor->palette();
+        draft->themes = editor->settings_.themes;
+        draft->themeIndex = editor->dark_ ? 1 : 0;
         SetWindowLongPtrW(dialog, DWLP_USER, reinterpret_cast<LPARAM>(draft.get()));
         draft->canvasBrush = CreateSolidBrush(draft->colors->canvas);
         draft->chromeBrush = CreateSolidBrush(draft->colors->chrome);
@@ -639,53 +852,34 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const auto tab = GetDlgItem(dialog, IDC_SETTINGS_TAB);
         SendMessageW(tab, LB_SETITEMHEIGHT, 0, MulDiv(37, GetDpiForWindow(dialog), 96));
         for (const auto name : pageNames) SendMessageW(tab, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
-        initializeToolbarSettings(dialog, *draft);
-        const auto chooser = GetDlgItem(dialog, IDC_HEADER);
-        SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fade In (gradual)"));
-        SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fade"));
-        SendMessageW(chooser, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Slide"));
-        SendMessageW(chooser, CB_SETCURSEL, static_cast<WPARAM>(editor->settings_.headerAnimation), 0);
-        const auto theme = GetDlgItem(dialog, IDC_THEME);
-        for (const auto name : {L"Light", L"Dark", L"Use system theme"})
-            SendMessageW(theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
-        SendMessageW(theme, CB_SETCURSEL, editor->settings_.systemTheme ? 2 : editor->settings_.dark ? 1 : 0, 0);
-        CheckDlgButton(dialog, IDC_WRAP, editor->settings_.wrap ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(dialog, IDC_SHOW_HANDLES, editor->settings_.showHandles ? BST_CHECKED : BST_UNCHECKED);
-        SetDlgItemInt(dialog, IDC_WRAP_PADDING, editor->settings_.wrapPadding, FALSE);
-        SetDlgItemInt(dialog, IDC_PAGE_PADDING, editor->settings_.pagePadding, FALSE);
-        SetDlgItemInt(dialog, IDC_FADE_RADIUS, editor->settings_.fadeRadius, FALSE);
-        const auto decimal = [&](int field, double value) {
-            auto text = std::to_wstring(value);
-            text.erase(text.find_last_not_of(L'0') + 1);
-            if (text.back() == L'.') text.pop_back();
-            SetDlgItemTextW(dialog, field, text.c_str());
+        const auto options = [&](int id, std::initializer_list<const wchar_t*> labels) {
+            for (const auto label : labels) SendDlgItemMessageW(dialog, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         };
-        decimal(IDC_CHROME_DELAY, editor->settings_.chromeDelayMs / 1000.0);
-        decimal(IDC_CHROME_FADE, editor->settings_.chromeFadeMs / 1000.0);
-        decimal(IDC_CHROME_OPACITY, editor->settings_.chromeOpacityPercent / 100.0);
-        const auto& busy = editor->settings_.busyCursor;
-        SetDlgItemInt(dialog, IDC_BUSY_SIZE, busy.size, TRUE);
-        decimal(IDC_BUSY_PERIOD, busy.periodMs / 1000.0);
-        SetDlgItemInt(dialog, IDC_BUSY_X, busy.x, TRUE);
-        SetDlgItemInt(dialog, IDC_BUSY_Y, busy.y, TRUE);
-        CheckDlgButton(dialog, IDC_HIDE_HEADER, editor->settings_.hideHeader ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(dialog, IDC_HIDE_STATUS, editor->settings_.hideStatus ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(dialog, IDC_CLEAN_MAXIMIZE, editor->settings_.cleanOnMaximize ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(dialog, IDC_DEFAULT_CLEAN, editor->settings_.defaultClean ? BST_CHECKED : BST_UNCHECKED);
-        for (std::size_t i = 0; i < selectionCount; ++i)
-            CheckDlgButton(dialog, IDC_COUNT_CHARACTERS + static_cast<int>(i),
-                static_cast<UINT>(editor->settings_.selectionCounts[i]));
+        options(IDC_HEADER, {L"Fade In (gradual)", L"Fade", L"Slide"});
+        options(IDC_THEME, {L"Light", L"Dark", L"Use system theme"});
+        options(IDC_SOFT_BREAK_SPACE, {L"Non-breaking space", L"Zero-width space", L"Regular space"});
+        options(IDC_THEME_VARIANT, {L"Light theme", L"Dark theme"});
+        SendDlgItemMessageW(dialog, IDC_THEME_VARIANT, CB_SETCURSEL, draft->themeIndex, 0);
+        CheckDlgButton(dialog, IDC_THEME_PREVIEW, editor->settings_.previewTheme ? BST_CHECKED : BST_UNCHECKED);
+        for (std::size_t i = 0; i < themeColors.size(); ++i) {
+            const auto group = i / 9;
+            const auto row = i % 9;
+            addDialogControl(dialog, L"BUTTON", themeColors[i].name, BS_OWNERDRAW | WS_TABSTOP,
+                dialogRect(dialog, group ? 300 : 125, 83 + static_cast<int>(row) * 14, 156, 13),
+                IDC_THEME_SWATCH_FIRST + static_cast<int>(i));
+        }
         int documentRow = 80, toolRow = 80;
         auto previous = GetDlgItem(dialog, IDC_SETTINGS_TAB);
-        for (std::size_t i = 0; i < commands.size(); ++i) {
-            if (!commands[i].configurable) continue;
-            const auto name = chordName(editor->settings_.keys[i]);
-            const auto document = i <= index(Action::view);
+        std::vector<std::size_t> shortcutOrder{index(Action::newFile), index(Action::newWindow)};
+        for (std::size_t i = 1; i < commands.size(); ++i)
+            if (commands[i].configurable && i != index(Action::newWindow)) shortcutOrder.push_back(i);
+        for (const auto i : shortcutOrder) {
+            const auto document = i <= index(Action::view) || i == index(Action::newWindow);
             const auto x = document ? 125 : 307;
             auto& y = document ? documentRow : toolRow;
             addDialogControl(dialog, L"STATIC", commands[i].label, SS_LEFT,
                 dialogRect(dialog, x, y + 2, 82, 11), IDC_KEY_LABEL_FIRST + static_cast<int>(i));
-            const auto field = addDialogControl(dialog, L"EDIT", name.c_str(), WS_TABSTOP | ES_AUTOHSCROLL | WS_BORDER,
+            const auto field = addDialogControl(dialog, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL,
                 dialogRect(dialog, x + 84, y, 65, 15), IDC_KEYS_FIRST + static_cast<int>(i));
             SendMessageW(field, EM_SETLIMITTEXT, 48, 0);
             SetWindowPos(field, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -695,9 +889,25 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
             wchar_t name[24]{};
             GetClassNameW(child, name, static_cast<int>(std::size(name)));
-            if (std::wstring_view(name) == L"Button")
-                SetWindowSubclass(child, settingsButtonProc, 1, reinterpret_cast<DWORD_PTR>(draft->colors));
+            const auto type = std::wstring_view(name);
+            const auto id = GetDlgCtrlID(child);
+            const auto colors = reinterpret_cast<DWORD_PTR>(draft->colors);
+            if (type == L"Button")
+                SetWindowSubclass(child, settingsButtonProc, 1, colors);
+            else if (type == L"Edit") {
+                setupSettingsEdit(child);
+                SetWindowSubclass(child, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(editor));
+            } else if (type == L"ComboBox")
+                SetWindowSubclass(child, settingsFormProc, static_cast<UINT_PTR>(SettingsForm::combo), colors);
+            else if (id >= IDC_THEME_SLIDER_FIRST && id < IDC_THEME_SLIDER_FIRST + 3) {
+                const auto limit = id == IDC_THEME_SLIDER_FIRST ? 180 : 100;
+                SendMessageW(child, TBM_SETRANGEMIN, FALSE, -limit);
+                SendMessageW(child, TBM_SETRANGEMAX, FALSE, limit);
+                SetWindowSubclass(child, settingsFormProc, static_cast<UINT_PTR>(SettingsForm::slider), colors);
+            }
         }
+        for (std::size_t n = 0; n < pageNames.size(); ++n)
+            loadSettingsPage(dialog, *draft, static_cast<SettingsPage>(n), editor->settings_);
         auto addSpin = [&](int id, int field, int low, int high, bool decimal = false) {
             const auto buddy = GetDlgItem(dialog, field);
             const auto spin = CreateWindowExW(0, UPDOWN_CLASSW, nullptr, WS_CHILD | WS_VISIBLE |
@@ -708,13 +918,14 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             SendMessageW(spin, UDM_SETBUDDY, reinterpret_cast<WPARAM>(buddy), 0);
             SendMessageW(spin, UDM_SETRANGE32, low, high);
             SendMessageW(spin, UDM_SETPOS32, 0, value);
+            SetWindowSubclass(spin, settingsFormProc, static_cast<UINT_PTR>(SettingsForm::stepper),
+                reinterpret_cast<DWORD_PTR>(draft->colors));
         };
         auto generalSpin = IDC_GENERAL_SPIN_FIRST;
         for (const auto& [field, low, high] : {std::tuple{IDC_WRAP_PADDING, 0, 96}, std::tuple{IDC_PAGE_PADDING, 4, 96},
             std::tuple{IDC_FADE_RADIUS, minFadeRadius, maxFadeRadius}, std::tuple{IDC_BUSY_SIZE, 8, 48},
             std::tuple{IDC_BUSY_X, -48, 72}, std::tuple{IDC_BUSY_Y, -48, 72}})
             addSpin(generalSpin++, field, low, high);
-        initializeBehavior(dialog, editor->settings_, *draft);
         draft->filling = true;
         auto documentSpin = IDC_DOC_SPIN_FIRST;
         for (std::size_t factor = 0; factor < structureFactorCount; ++factor)
@@ -727,6 +938,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             std::tuple{IDC_NUMBER_CHARACTERS, 1, 1000}})
             addSpin(documentSpin++, field, low, high);
         draft->filling = false;
+        showThemeAdjustments(dialog, draft->themes[draft->themeIndex], true);
+        draft->swatches = draft->themes[draft->themeIndex].adjusted();
         displaySettingsPage(dialog, *draft, SettingsPage::appearance);
         SetFocus(tab);
         draft.release();
@@ -734,12 +947,48 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     }
     const auto draft = reinterpret_cast<SettingsDraft*>(GetWindowLongPtrW(dialog, DWLP_USER));
     if (!draft) return FALSE;
+    const auto editor = draft->editor;
     if (message == WM_NCDESTROY) {
         SetWindowLongPtrW(dialog, DWLP_USER, 0);
+        if (editor->themePreview_) {
+            editor->themePreview_.reset();
+            editor->repaintThemePreview(nullptr);
+        }
         delete draft;
         return FALSE;
     }
-    const auto editor = draft->editor;
+    const auto preview = [&] {
+        draft->swatches = draft->themes[draft->themeIndex].adjusted();
+        const auto enabled = draft->previewVisited && IsDlgButtonChecked(dialog, IDC_THEME_PREVIEW) == BST_CHECKED;
+        editor->themePreview_ = enabled ? std::optional{draft->swatches} : std::nullopt;
+        const auto palette = editor->palette();
+        if (draft->dialogPalette != palette) {
+            draft->dialogPalette = palette;
+            DeleteObject(draft->canvasBrush);
+            DeleteObject(draft->chromeBrush);
+            draft->canvasBrush = CreateSolidBrush(palette.canvas);
+            draft->chromeBrush = CreateSolidBrush(palette.chrome);
+        }
+        const BOOL darkCaption = enabled ? draft->themeIndex == 1 : editor->dark_;
+        DwmSetWindowAttribute(dialog, 20, &darkCaption, sizeof(darkCaption));
+        editor->repaintThemePreview(dialog);
+    };
+    if (message == WM_HSCROLL && lParam) {
+        const auto id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
+        if (id >= IDC_THEME_SLIDER_FIRST && id < IDC_THEME_SLIDER_FIRST + 3) {
+            auto& theme = draft->themes[draft->themeIndex];
+            theme.hue = static_cast<int>(SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST, TBM_GETPOS, 0, 0));
+            theme.brightness = static_cast<int>(SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST + 1, TBM_GETPOS, 0, 0));
+            theme.contrast = static_cast<int>(SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST + 2, TBM_GETPOS, 0, 0));
+            showThemeAdjustments(dialog, theme, false);
+            preview();
+            return TRUE;
+        }
+    }
+    if (message == WM_MEASUREITEM && reinterpret_cast<const MEASUREITEMSTRUCT*>(lParam)->CtlType == ODT_MENU) {
+        editor->measureMenu(*reinterpret_cast<MEASUREITEMSTRUCT*>(lParam));
+        return TRUE;
+    }
     if (message == WM_PAINT) {
         paintSettings(dialog, *draft);
         return TRUE;
@@ -757,7 +1006,9 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     }
     if (message == WM_DRAWITEM) {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-        if (item.CtlID == IDC_SETTINGS_TAB) drawSettingsTab(item, *draft);
+        if (item.CtlType == ODT_MENU) editor->drawMenu(item);
+        else if (item.CtlID >= IDC_THEME_SWATCH_FIRST && item.CtlID < IDC_THEME_SWATCH_FIRST + themeColors.size()) drawThemeSwatch(item, *draft);
+        else if (item.CtlID == IDC_SETTINGS_TAB) drawSettingsTab(item, *draft);
         else if (item.CtlID == IDC_TOOLBAR_LIST) drawToolbarSettings(item, *draft);
         else if (item.CtlType == ODT_COMBOBOX) drawSettingsCombo(item, *draft);
         else return FALSE;
@@ -783,8 +1034,35 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     const auto id = LOWORD(wParam);
     if (id == IDC_SETTINGS_TAB && HIWORD(wParam) == LBN_SELCHANGE) {
         const auto page = SendDlgItemMessageW(dialog, IDC_SETTINGS_TAB, LB_GETCURSEL, 0, 0);
-        if (page >= 0 && page < static_cast<LRESULT>(SettingsPage::count))
+        if (page >= 0 && page < static_cast<LRESULT>(SettingsPage::count)) {
             displaySettingsPage(dialog, *draft, static_cast<SettingsPage>(page));
+            if (draft->page == SettingsPage::theme) {
+                draft->previewVisited = true;
+                preview();
+            }
+        }
+        return TRUE;
+    }
+    if (id == IDC_THEME_VARIANT && HIWORD(wParam) == CBN_SELCHANGE) {
+        draft->themeIndex = SendDlgItemMessageW(dialog, IDC_THEME_VARIANT, CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
+        showThemeAdjustments(dialog, draft->themes[draft->themeIndex], true);
+        preview();
+        return TRUE;
+    }
+    if (id == IDC_THEME_PREVIEW && HIWORD(wParam) == BN_CLICKED) {
+        preview();
+        return TRUE;
+    }
+    if (id >= IDC_THEME_SWATCH_FIRST && id < IDC_THEME_SWATCH_FIRST + themeColors.size() && HIWORD(wParam) == BN_CLICKED) {
+        const auto& field = themeColors[id - IDC_THEME_SWATCH_FIRST];
+        auto& value = draft->themes[draft->themeIndex].base.*field.value;
+        const auto original = value;
+        ColorDraft color{editor, draft->colors, field.name, value, [&](COLORREF updated) {
+            value = updated;
+            preview();
+        }};
+        if (DialogBoxParamW(editor->instance_, MAKEINTRESOURCEW(IDD_THEME_COLOR), dialog, settingsColorProc,
+            reinterpret_cast<LPARAM>(&color)) != IDOK) color.change(original);
         return TRUE;
     }
     if (!draft->filling && id == IDC_ANALYSIS_PRESET && HIWORD(wParam) == CBN_SELCHANGE) {
@@ -825,8 +1103,9 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             return TRUE;
         }
         auto name = id == IDC_RENAME_PRESET ? draft->presets[selected].name : std::wstring{};
-        if (DialogBoxParamW(editor->instance_, MAKEINTRESOURCEW(IDD_PRESET_NAME), dialog, presetNameProc,
-            reinterpret_cast<LPARAM>(&name)) != IDOK) return TRUE;
+        PresetNameDraft rename{editor, draft->colors, name};
+        if (DialogBoxParamW(editor->instance_, MAKEINTRESOURCEW(IDD_PRESET_NAME), dialog, settingsPresetProc,
+            reinterpret_cast<LPARAM>(&rename)) != IDOK) return TRUE;
         for (std::size_t n = 0; n < draft->presets.size(); ++n) {
             if (id == IDC_RENAME_PRESET && n == selected) continue;
             if (CompareStringOrdinal(draft->presets[n].name.c_str(), -1, name.c_str(), -1, TRUE) == CSTR_EQUAL) {
@@ -843,17 +1122,27 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     case IDCANCEL:
         EndDialog(dialog, IDCANCEL);
         return TRUE;
-    case IDC_RESET_KEYS:
-        for (std::size_t i = 0; i < commands.size(); ++i) {
-            if (commands[i].configurable) SetDlgItemTextW(dialog, IDC_KEYS_FIRST + static_cast<int>(i), chordName(commands[i].shortcut).c_str());
+    case IDC_RESTORE_PAGE: {
+        const Settings defaults;
+        if (draft->page == SettingsPage::theme) {
+            draft->themes[draft->themeIndex] = defaults.themes[draft->themeIndex];
+            CheckDlgButton(dialog, IDC_THEME_PREVIEW, BST_CHECKED);
+            showThemeAdjustments(dialog, draft->themes[draft->themeIndex], true);
+            preview();
+        } else {
+            loadSettingsPage(dialog, *draft, draft->page, defaults);
+            RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
         return TRUE;
+    }
     case IDOK: {
         const auto focusField = [&](int field) {
             displaySettingsPage(dialog, *draft, settingsPage(field));
             SetFocus(GetDlgItem(dialog, field));
         };
         auto changes = editor->settings_;
+        changes.themes = draft->themes;
+        changes.previewTheme = IsDlgButtonChecked(dialog, IDC_THEME_PREVIEW) == BST_CHECKED;
         changes.headerAnimation = static_cast<HeaderAnimation>(SendDlgItemMessageW(dialog, IDC_HEADER, CB_GETCURSEL, 0, 0));
         const auto theme = SendDlgItemMessageW(dialog, IDC_THEME, CB_GETCURSEL, 0, 0);
         changes.systemTheme = theme == 2;
@@ -961,6 +1250,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         changes.toolbar.outlined = IsDlgButtonChecked(dialog, IDC_TOOLBAR_OUTLINES) == BST_CHECKED;
         changes.toolbar.position = SendDlgItemMessageW(dialog, IDC_TOOLBAR_POSITION, CB_GETCURSEL, 0, 0) == 1 ?
             ToolbarPosition::workspaceEdge : ToolbarPosition::followWrapping;
+        changes.preserveInlineTabs = IsDlgButtonChecked(dialog, IDC_PRESERVE_INLINE_TABS) == BST_CHECKED;
+        changes.preserveNewlineTabs = IsDlgButtonChecked(dialog, IDC_PRESERVE_NEWLINE_TABS) == BST_CHECKED;
         changes.plainPageBreaks = IsDlgButtonChecked(dialog, IDC_PLAIN_PAGE_BREAKS) == BST_CHECKED;
         changes.formattingSigns = static_cast<CountVisibility>(IsDlgButtonChecked(dialog, IDC_FORMATTING_SIGNS));
         changes.softBreakSpace = static_cast<SoftBreakSpace>(SendDlgItemMessageW(dialog, IDC_SOFT_BREAK_SPACE, CB_GETCURSEL, 0, 0));
@@ -990,6 +1281,152 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     default:
         return FALSE;
     }
+}
+
+INT_PTR CALLBACK Editor::settingsPresetProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        const auto draft = reinterpret_cast<PresetNameDraft*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        const auto field = GetDlgItem(dialog, IDC_PRESET_NAME);
+        setupSettingsEdit(field);
+        SetWindowSubclass(field, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(draft->editor));
+        for (const auto id : {IDOK, IDCANCEL})
+            SetWindowSubclass(GetDlgItem(dialog, id), settingsButtonProc, 1, reinterpret_cast<DWORD_PTR>(draft->colors));
+        SetWindowTextW(field, draft->name.c_str());
+        SendMessageW(field, EM_SETLIMITTEXT, 80, 0);
+        return TRUE;
+    }
+    const auto draft = reinterpret_cast<PresetNameDraft*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!draft) return FALSE;
+    if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
+        const auto dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, draft->colors->ink);
+        SetBkColor(dc, draft->colors->chrome);
+        SetDCBrushColor(dc, draft->colors->chrome);
+        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    }
+    if (message == WM_MEASUREITEM && reinterpret_cast<const MEASUREITEMSTRUCT*>(lParam)->CtlType == ODT_MENU) {
+        draft->editor->measureMenu(*reinterpret_cast<MEASUREITEMSTRUCT*>(lParam));
+        return TRUE;
+    }
+    if (message == WM_DRAWITEM && reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlType == ODT_MENU) {
+        draft->editor->drawMenu(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wParam) == IDCANCEL) EndDialog(dialog, IDCANCEL);
+    else if (LOWORD(wParam) == IDOK) {
+        wchar_t value[81]{};
+        GetDlgItemTextW(dialog, IDC_PRESET_NAME, value, static_cast<int>(std::size(value)));
+        std::wstring name(value);
+        const auto first = name.find_first_not_of(L" \t");
+        if (first == std::wstring::npos) return TRUE;
+        name = name.substr(first, name.find_last_not_of(L" \t") - first + 1);
+        if (CompareStringOrdinal(name.c_str(), -1, L"(custom)", -1, TRUE) == CSTR_EQUAL) {
+            MessageBoxW(dialog, L"Choose a different name for the preset.", L"Preset name", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        draft->name = std::move(name);
+        EndDialog(dialog, IDOK);
+    } else return FALSE;
+    return TRUE;
+}
+
+INT_PTR CALLBACK Editor::settingsColorProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        const auto draft = reinterpret_cast<ColorDraft*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SetWindowTextW(dialog, draft->name);
+        const auto hex = GetDlgItem(dialog, IDC_COLOR_HEX);
+        setupSettingsEdit(hex);
+        SetWindowSubclass(hex, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(draft->editor));
+        SendMessageW(hex, EM_SETLIMITTEXT, 7, 0);
+        for (int n = 0; n < 3; ++n) {
+            const auto slider = GetDlgItem(dialog, IDC_COLOR_SLIDER_FIRST + n);
+            SendMessageW(slider, TBM_SETRANGEMAX, FALSE, 255);
+            SetWindowSubclass(slider, settingsFormProc, static_cast<UINT_PTR>(SettingsForm::slider),
+                reinterpret_cast<DWORD_PTR>(draft->colors));
+        }
+        for (const auto id : {IDOK, IDCANCEL})
+            SetWindowSubclass(GetDlgItem(dialog, id), settingsButtonProc, 1, reinterpret_cast<DWORD_PTR>(draft->colors));
+        draft->filling = true;
+        SetWindowTextW(hex, colorHex(draft->value).c_str());
+        positionColorSliders(dialog, draft->value);
+        draft->filling = false;
+        return TRUE;
+    }
+    const auto draft = reinterpret_cast<ColorDraft*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!draft) return FALSE;
+    const auto& colors = *draft->colors;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(dialog, &paint);
+        RECT bounds{};
+        GetClientRect(dialog, &bounds);
+        fill(dc, bounds, colors.chrome);
+        const auto chip = dialogRect(dialog, 133, 14, 94, 17);
+        roundRect(dc, chip, MulDiv(7, GetDpiForWindow(dialog), 96), draft->value);
+        SetDCBrushColor(dc, colors.line);
+        FrameRect(dc, &chip, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        EndPaint(dialog, &paint);
+        return TRUE;
+    }
+    if (message == WM_ERASEBKGND) return TRUE;
+    if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORDLG) {
+        const auto dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, colors.ink);
+        SetBkColor(dc, colors.chrome);
+        SetDCBrushColor(dc, colors.chrome);
+        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    }
+    if (message == WM_MEASUREITEM && reinterpret_cast<const MEASUREITEMSTRUCT*>(lParam)->CtlType == ODT_MENU) {
+        draft->editor->measureMenu(*reinterpret_cast<MEASUREITEMSTRUCT*>(lParam));
+        return TRUE;
+    }
+    if (message == WM_DRAWITEM && reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlType == ODT_MENU) {
+        draft->editor->drawMenu(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+        return TRUE;
+    }
+    const auto update = [&] {
+        draft->change(draft->value);
+        RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    };
+    if (message == WM_HSCROLL && lParam) {
+        const auto red = SendDlgItemMessageW(dialog, IDC_COLOR_SLIDER_FIRST, TBM_GETPOS, 0, 0);
+        const auto green = SendDlgItemMessageW(dialog, IDC_COLOR_SLIDER_FIRST + 1, TBM_GETPOS, 0, 0);
+        const auto blue = SendDlgItemMessageW(dialog, IDC_COLOR_SLIDER_FIRST + 2, TBM_GETPOS, 0, 0);
+        draft->value = RGB(red, green, blue);
+        draft->filling = true;
+        SetDlgItemTextW(dialog, IDC_COLOR_HEX, colorHex(draft->value).c_str());
+        draft->filling = false;
+        EnableWindow(GetDlgItem(dialog, IDOK), TRUE);
+        update();
+        return TRUE;
+    }
+    if (message == WM_COMMAND) {
+        switch (LOWORD(wParam)) {
+        case IDC_COLOR_HEX:
+            if (HIWORD(wParam) == EN_CHANGE && !draft->filling) {
+                wchar_t hex[8]{};
+                GetDlgItemTextW(dialog, IDC_COLOR_HEX, hex, static_cast<int>(std::size(hex)));
+                const auto color = parseColor(hex);
+                EnableWindow(GetDlgItem(dialog, IDOK), color.has_value());
+                if (color) {
+                    draft->value = *color;
+                    positionColorSliders(dialog, *color);
+                    update();
+                }
+            }
+            return TRUE;
+        case IDOK:
+            if (!IsWindowEnabled(GetDlgItem(dialog, IDOK))) return TRUE;
+            [[fallthrough]];
+        case IDCANCEL:
+            EndDialog(dialog, LOWORD(wParam));
+            return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 } // namespace slate

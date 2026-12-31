@@ -527,7 +527,7 @@ void Editor::drawScrollSelection(HDC dc, const Scrollbar& bar) const {
     ScreenToClient(workspace_, &pointer);
     if (const auto handle = handleAt(pointer))
         if (const auto section = sectionRange(handleKey(*handle)))
-            draw(*section, dark_ ? RGB(79, 78, 105) : RGB(216, 218, 237), -2, true);
+            draw(*section, palette().rangePreview, -2, true);
 }
 
 } // namespace slate

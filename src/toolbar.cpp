@@ -156,7 +156,8 @@ Editor::ToolLayout Editor::toolbarLayout() const {
             const auto text = l + keyWidth + u(10);
             result.symbolName = {text, top, r, top + u(22)};
             auto& filter = result.fields[static_cast<std::size_t>(ToolField::symbolFilter)];
-            filter = {text, top + u(30), r - u(22), top + u(55)};
+            filter = {text, top + u(30), r - u(43), top + u(55)};
+            place(tool, ToolPart::symbolTags, {r - u(42), top + u(30), r - u(22), top + u(55)});
             place(tool, ToolPart::filterField, filter);
             place(tool, ToolPart::clearFilter, {r - u(22), top + u(30), r, top + u(55)});
             const auto gridBottom = footer - u(5);
@@ -230,6 +231,8 @@ LRESULT CALLBACK Editor::toolEditProc(HWND input, UINT message, WPARAM wParam, L
 
 Editor::ToolHit Editor::toolHit(POINT point) const {
     const auto layout = toolbarLayout();
+    const auto tagList = symbolTagBounds(layout);
+    if (PtInRect(&tagList, point)) return {Tool::symbols, ToolPart::symbolTagList};
     if (PtInRect(&layout.handleHit, point)) return {Tool::find, ToolPart::handle};
     for (const auto tool : settings_.toolbar.order) {
         if (PtInRect(&layout.buttonHits[index(tool)], point)) return {tool, ToolPart::button};
@@ -276,6 +279,7 @@ void Editor::closeTool(Tool tool) {
     if (tool != Tool::debug && activeToolInput_ && ((*activeToolInput_ == ToolField::symbolFilter) == (tool == Tool::symbols)))
         releaseToolInput(true);
     tools_[index(tool)] = {};
+    if (tool == Tool::symbols) symbolTags_.reset();
     if (tool == Tool::debug && debugLog_) {
         if (GetFocus() == debugLog_) SetFocus(edit_);
         ShowWindow(debugLog_, SW_HIDE);
@@ -333,6 +337,8 @@ void Editor::refreshToolbar() {
         tip(25, panelClip(layout, toolControl(layout, Tool::symbols, ToolPart::symbolPreview)), L"Insert selected symbol");
         tip(44, panelClip(layout, toolControl(layout, Tool::debug, ToolPart::debugOptions)), L"Debug options");
         tip(61, layout.handleHit, L"Drag to move toolbar");
+        if (initializeTips) tip(62, {}, L"");
+        refreshSymbolTooltip(layout);
     }
     if (!IsRectEmpty(&layout.handle)) InvalidateRect(workspace_, &layout.handle, FALSE);
     for (const auto& bounds : layout.buttons)
@@ -364,6 +370,7 @@ void Editor::toolbarTick() {
     const auto layout = toolbarLayout();
     if (debugOpen) refreshDebugLog(layout);
     if (!pointerMoved) return;
+    refreshSymbolTooltip(layout);
     const auto radius = interfaceFadeRadius();
     const auto affected = [&](RECT rect) {
         return !IsRectEmpty(&rect) && (proximity(rect, pointer, radius) > 0.0 ||
@@ -402,10 +409,11 @@ void Editor::focusToolInput(ToolField field) {
         input = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP,
             0, 0, 0, 0, workspace_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(toolInputBase + n)), instance_, nullptr);
         if (!input) return;
-        static constexpr const wchar_t* cues[]{L"Find text", L"Replace with", L"Filter by name"};
+        static constexpr const wchar_t* cues[]{L"Find text", L"Replace with", L"Filter by name or tag"};
         SendMessageW(input, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cues[n]));
         SendMessageW(input, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(layout.unit(3), layout.unit(3)));
         SendMessageW(input, EM_SETLIMITTEXT, 32767, 0);
+        SetWindowSubclass(input, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
         SetWindowSubclass(input, toolEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
     activeToolInput_ = field;
@@ -421,6 +429,7 @@ void Editor::focusToolInput(ToolField field) {
 void Editor::releaseToolInput(bool returnFocus) {
     if (!activeToolInput_) return;
     const auto input = toolInputs_[static_cast<std::size_t>(*activeToolInput_)];
+    if (*activeToolInput_ == ToolField::symbolFilter) symbolTags_.reset();
     activeToolInput_.reset();
     if (returnFocus && GetFocus() == input) SetFocus(edit_);
     ShowWindow(input, SW_HIDE);
@@ -446,7 +455,10 @@ bool Editor::toolInputMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESUL
         auto text = std::wstring(static_cast<std::size_t>(GetWindowTextLengthW(input)) + 1, L'\0');
         text.resize(GetWindowTextW(input, text.data(), static_cast<int>(text.size())));
         toolText_[n] = std::move(text);
-        if (n == static_cast<std::size_t>(ToolField::symbolFilter)) filterSymbols();
+        if (n == static_cast<std::size_t>(ToolField::symbolFilter)) {
+            filterSymbols();
+            suggestSymbolTags(false);
+        }
         if (n == static_cast<std::size_t>(ToolField::query)) findStatus_.clear();
         refreshToolbar();
     }
@@ -463,6 +475,7 @@ bool Editor::toolKey(HWND window, UINT key, unsigned modifiers) {
         else stepZoom(key == VK_OEM_4 ? -1 : 1);
         return true;
     }
+    if (field == ToolField::symbolFilter && symbolTagKey(key, modifiers)) return true;
     if (key == VK_ESCAPE) {
         closeTool(field == ToolField::symbolFilter ? Tool::symbols : Tool::find);
         return true;
@@ -488,6 +501,8 @@ bool Editor::toolbarPress(POINT point) {
         return false;
     }
     auto& panel = tools_[index(hit.tool)];
+    if (hit.part != ToolPart::symbolTags && hit.part != ToolPart::symbolTagList && hit.part != ToolPart::filterField)
+        symbolTags_.reset();
     switch (hit.part) {
     case ToolPart::button: panel.open ? closeTool(hit.tool) : openTool(hit.tool); break;
     case ToolPart::pin: panel.pinned = !panel.pinned; break;
@@ -518,20 +533,27 @@ bool Editor::toolbarPress(POINT point) {
     }
     case ToolPart::debugOptions: debugOptions(toolControl(toolbarLayout(), Tool::debug, ToolPart::debugOptions)); break;
     case ToolPart::debugLog: {
-        if (!debugLog_) {
-            debugLog_ = CreateWindowExW(0, L"EDIT", debugLogText_.c_str(),
-                WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, 0, 0, 0,
-                workspace_, nullptr, instance_, nullptr);
-            if (!debugLog_) break;
-            SetWindowSubclass(debugLog_, toolEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        }
-        releaseToolInput(false);
-        SetWindowTextW(debugLog_, debugLogText_.c_str());
-        SetFocus(workspace_);
         const auto layout = toolbarLayout();
-        placeToolEdit(debugLog_, layout.debugLog, layout);
+        refreshDebugLog(layout);
+        if (!debugLog_) break;
+        releaseToolInput(false);
         ShowWindow(debugLog_, SW_SHOWNA);
         SetFocus(debugLog_);
+        break;
+    }
+    case ToolPart::symbolTags: {
+        const bool showing = symbolTags_.has_value();
+        focusToolInput(ToolField::symbolFilter);
+        if (showing) symbolTags_.reset();
+        else suggestSymbolTags(true);
+        break;
+    }
+    case ToolPart::symbolTagList: {
+        const auto layout = toolbarLayout();
+        const auto list = symbolTagBounds(layout);
+        const auto row = symbolTags_->first + (point.y - list.top) / layout.unit(23);
+        if (row >= 0 && static_cast<std::size_t>(row) < symbolTags_->matches.size())
+            acceptSymbolTag(symbolTags_->matches[row]);
         break;
     }
     case ToolPart::clearFilter: {
@@ -715,6 +737,12 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
     } else if (part == ToolPart::retract || part == ToolPart::clearFilter) {
         line(-3, -3, 4, 4);
         line(-3, 3, 4, -4);
+    } else if (part == ToolPart::symbolTags) {
+        const POINT points[]{{x + d(-4), y + d(-2)}, {x + d(4), y + d(-2)}, {x, y + d(3)}};
+        SetDCBrushColor(dc, ink);
+        const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        Polygon(dc, points, 3);
+        SelectObject(dc, brush);
     } else if (part == ToolPart::expandReplace) {
         const int angle = replaceExpanded_ ? -1 : 1;
         line(-4, -2 * angle, 0, 2 * angle);
@@ -793,6 +821,7 @@ void Editor::drawToolbar(HDC dc) {
             drawToolGlyph(surface, rect, ToolPart::button, tool, hot ? colors.accent : colors.muted);
         });
     }
+    drawSymbolTags(dc, layout, pointer);
 }
 
 void Editor::drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT pointer) {
@@ -841,16 +870,13 @@ void Editor::drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT po
     } else if (tool == Tool::symbols) {
         const auto clear = toolControl(layout, tool, ToolPart::clearFilter);
         if (!IsRectEmpty(&clear)) fill(dc, clear, colors.canvas);
-        field(ToolField::symbolFilter, L"Filter by name");
+        field(ToolField::symbolFilter, L"Filter by name or tag");
+        button(ToolPart::symbolTags, {}, symbolTags_.has_value());
         button(ToolPart::clearFilter);
         drawSymbolGrid(dc, layout, pointer);
     } else {
         fill(dc, layout.debugLog, colors.canvas);
-        if (!debugLog_ || !IsWindowVisible(debugLog_)) {
-            auto box = inset(layout.debugLog, u(4));
-            SetTextColor(dc, colors.ink);
-            DrawTextW(dc, debugLogText_.c_str(), -1, &box, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
-        }
+        if (debugLog_ && !IsWindowVisible(debugLog_)) paintSecondaryEdit(dc, debugLog_, layout.debugLog, false);
         button(ToolPart::debugOptions);
     }
 }

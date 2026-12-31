@@ -44,8 +44,14 @@ CleanSlate saves modified preferences in `CleanSlate.ini` next to the executable
 - **Shift+Enter** inserts a newline followed by a non-breaking space. Choose a zero-width or regular space in **Settings → Editing**. Enter and Shift+Enter carry the current leading tabs to the new line by default. **Preserve in-line tabulation when typing** removes the next tab when a typed character reaches its stop. **Ctrl+Alt+-** inserts an em dash, **Ctrl+Alt+Shift+-** inserts an en dash, and **Ctrl+Shift+Space** inserts a nonbreaking space. Modify editing shortcuts through Settings.
 - The status bar can show character, word, line, paragraph, and page counts. Checked counters are always visible, shaded counters show for selections, and unchecked counters are hidden. The optional edited-paragraph count includes moved paragraphs and disappears at zero. **Order and score** shows the functional order and weighted score as `order (score)`. It defaults to handle hover and can follow the selection or caret, or be hidden.
 - **Formatting signs** in the workspace menu and settings offers **Off** (default), **Selected text only**, and **Always**. Marks are drawn over the text without widening zero-width spaces. Manual page breaks have a dashed guide. Enable **Show page breaks in Plain view** to see automatic print-page breaks as well. Both views can scroll two-thirds of a workspace height past the final line, rounded to the nearest line.
-- **Open new window** starts a separate editor window. **Revert to last save** restores the last saved text after confirmation. Undo and redo cover selection changes and folding as well as text edits.
+- **New window** starts a separate editor window (**Ctrl+Shift+N** by default). **Revert to last save** restores the last saved text after confirmation. Undo and redo cover selection changes and folding as well as text edits.
 - New files use UTF-8 and CRLF. Existing UTF-8 and BOM-marked UTF-16 files retain their encoding and first newline style. Saving a file with mixed line endings standardizes them to that style.
+
+## Settings and themes
+
+Each Settings tab has **Restore to defaults**. The **Theme** tab edits Light and Dark independently. Click a swatch to change a color by RGB or hex, or use Hue, Brightness, and Contrast to adjust the entire palette. Preview applies changes while the dialog is open. Save keeps them in the portable INI, and Cancel restores the previous appearance. Theme restores apply to the currently selected palette.
+
+The Insert symbol filter accepts Unicode names and tags. Open its dropdown to browse tags, or type the beginning of a tag and choose a suggestion with the arrow keys and Enter. Hover an abbreviated symbol name to read it in full.
 
 ## Build and test
 

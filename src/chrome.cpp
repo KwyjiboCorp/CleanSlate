@@ -160,11 +160,11 @@ void Editor::renderHeader() {
         const auto x = (rect.left + rect.right) / 2;
         const bool hot = part == hotPart_ || part == pressedPart_ || (part == HeaderPart::menu && popup_ == Popup::app);
         const bool pinned = part == HeaderPart::pin && settings_.pin;
-        const auto ink = part == HeaderPart::close && hot ? RGB(255,255,255) :
+        const auto ink = part == HeaderPart::close && hot ? colors.closeInk :
             pinned ? colors.accent : hot ? colors.ink : colors.muted;
         if (hot || pinned) {
             --rect.bottom;
-            fill(dc, rect, part == HeaderPart::close ? RGB(178,45,50) : colors.hover);
+            fill(dc, rect, part == HeaderPart::close ? colors.closeHover : colors.hover);
         }
         const int half = scale(5);
         switch (part) {
@@ -235,8 +235,8 @@ void Editor::renderHeader() {
     const auto previous = SelectObject(dc, uiFont_);
     if (!IsRectEmpty(&rect)) {
         const bool open = popup_ == Popup::windows;
-        if (open) roundRect(dc, rect, scale(5), RGB(40, 42, 40));
-        label(dc, filenameLabel(), rect, open ? RGB(236, 238, 236) : colors.muted,
+        if (open) roundRect(dc, rect, scale(5), colors.windowMenu);
+        label(dc, filenameLabel(), rect, open ? colors.windowMenuInk : colors.muted,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
     SelectObject(dc, previous);
@@ -515,7 +515,7 @@ void Editor::drawMenu(const DRAWITEMSTRUCT& item) const {
     const auto colors = palette();
     const auto rect = item.rcItem;
     const bool disabled = item.itemState & ODS_GRAYED;
-    fill(item.hDC, rect, item.itemState & ODS_SELECTED ? colors.hover : colors.chrome);
+    fill(item.hDC, rect, item.itemState & ODS_SELECTED ? (popup_ == Popup::input ? colors.selection : colors.hover) : colors.chrome);
     const auto previous = SelectObject(item.hDC, uiFont_);
     auto padded = rect;
     InflateRect(&padded, -scale(12), 0);

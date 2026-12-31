@@ -601,6 +601,16 @@ void manualPageBreaksAndEmptyLineScores() {
     require(document.structure().scores[0].weight == 9 && document.structure().scores[1].weight == 42,
         "Turning both caps off exposes the full signed-tenths score");
 
+    document.reset(L"Before\n\n\nHeld\n\n\nAfter");
+    const auto held = document.structure().paragraphs[1];
+    const auto pieces = document.fragments(std::array{held});
+    require(!document.previewSplice(pieces, held.start, false, true, true) &&
+        !document.previewSplice(pieces, held.end, false, true, true),
+        "Dropping a grabbed paragraph at its own position retains both blank-line runs");
+    const auto moved = document.previewSplice(pieces, document.text().size(), false, true, true);
+    require(moved && moved->snapshot.text == L"Before\n\n\n\n\nAfter\n\nHeld",
+        "Moving the paragraph elsewhere retains the blank lines on both sides of the source");
+
     document.reset(L"A\n\t\n\t\t\nB\n\t \t\nC");
     const auto& structure = document.structure();
     require(structure.paragraphs.size() == 2 && structure.boundaries[0].strength == 2,

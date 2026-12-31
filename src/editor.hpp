@@ -16,17 +16,6 @@
 
 namespace slate {
 
-struct Palette {
-    COLORREF canvas, chrome, paper, desk, ink, muted, line, hover, accent, selection;
-};
-inline constexpr Palette light{
-    RGB(250,249,247), RGB(243,241,237), RGB(255,254,250), RGB(234,232,226), RGB(40,39,36),
-    RGB(101,98,91), RGB(222,219,212), RGB(231,228,220), RGB(68,103,81), RGB(205,226,209)
-};
-inline constexpr Palette dark{
-    RGB(25,27,25), RGB(34,36,32), RGB(35,37,33), RGB(20,22,20), RGB(239,238,231),
-    RGB(183,185,172), RGB(56,59,51), RGB(50,55,46), RGB(164,202,173), RGB(59,87,65)
-};
 inline constexpr int titleHeight = 42;
 inline constexpr int statusHeight = 30;
 inline constexpr int gutterWidth = 37;
@@ -303,7 +292,7 @@ private:
     bool maximized_{};
     bool cleanMode_{};
     bool changingWindowMode_{};
-    enum class Popup { none, app, window, section, workspace, placement, symbol, windows, debug };
+    enum class Popup { none, app, window, section, workspace, placement, symbol, windows, debug, input };
     Popup popup_{Popup::none};
     struct BarAnimation {
         double progress{1.0};
@@ -397,6 +386,8 @@ private:
     static LRESULT CALLBACK editProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
                                     UINT_PTR subclass, DWORD_PTR data);
     static INT_PTR CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static INT_PTR CALLBACK settingsPresetProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+    static INT_PTR CALLBACK settingsColorProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     static INT_PTR CALLBACK structureProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
     LRESULT windowMessage(UINT message, WPARAM wParam, LPARAM lParam);
@@ -415,7 +406,14 @@ private:
     void minimize();
     void toggleRoll();
     void animateRoll();
-    const Palette& palette() const { return dark_ ? dark : light; }
+    std::array<Palette, 2> appliedPalettes_{light, dark};
+    std::optional<Palette> themePreview_;
+    const Palette& palette() const { return themePreview_ ? *themePreview_ : appliedPalettes_[dark_ ? 1 : 0]; }
+    void applyPalettes();
+    void repaintThemePreview(HWND dialog);
+    void openSecondaryTextMenu(HWND input, POINT screen);
+    static LRESULT CALLBACK secondaryEditProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    void paintSecondaryEdit(HDC, HWND, RECT, bool framed) const;
     int interfaceFadeRadius() const { return scale(settings_.fadeRadius); }
     void initialize();
     void updateFonts();
@@ -592,7 +590,7 @@ private:
     enum class ToolField : std::size_t { query, replacement, symbolFilter, count };
     enum class ToolPart { none, button, handle, panel, pin, retract, previous, all, next, matchCase,
                           expandReplace, replaceOne, replaceAll, clearFilter, grid, gridScroll, query,
-                          replacement, filterField, symbolPreview, debugOptions, debugLog, columnScroll, count };
+                          replacement, filterField, symbolTags, symbolTagList, symbolPreview, debugOptions, debugLog, columnScroll, count };
     struct ToolBox { bool open{}, pinned{true}; };
     struct ToolLayout {
         double scale{1.0};
@@ -611,6 +609,7 @@ private:
     std::array<HWND, static_cast<std::size_t>(ToolField::count)> toolInputs_{};
     HWND toolTips_{}, debugLog_{};
     std::wstring debugLogText_;
+    RECT debugEditRect_{};
     std::optional<SectionKey> debugSection_;
     std::size_t debugRevision_{};
     void refreshDebugLog(const ToolLayout& layout);
@@ -669,6 +668,16 @@ private:
     void drawSymbolGrid(HDC dc, const ToolLayout& layout, POINT pointer);
     void loadSymbols();
     void filterSymbols();
+    struct SymbolTags { std::vector<std::size_t> matches; int active{}, first{}; };
+    std::optional<SymbolTags> symbolTags_;
+    std::wstring symbolTooltip_;
+    void suggestSymbolTags(bool all);
+    void acceptSymbolTag(std::size_t tag);
+    bool symbolTagKey(UINT key, unsigned modifiers);
+    RECT symbolTagBounds(const ToolLayout& layout) const;
+    void drawSymbolTags(HDC dc, const ToolLayout& layout, POINT pointer);
+    void refreshSymbolTooltip(const ToolLayout& layout);
+    std::wstring symbolDescription(const ToolLayout& layout, POINT point) const;
     std::optional<std::size_t> symbolAt(const ToolLayout& layout, POINT point) const;
     std::optional<std::size_t> symbolGridItem(int row, int column, int columns) const;
     int symbolRowCount(int columns) const;

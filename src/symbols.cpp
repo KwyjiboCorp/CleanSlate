@@ -143,12 +143,34 @@ void Editor::loadSymbols() {
     filterSymbols();
 }
 
+namespace {
+struct SymbolTag { std::wstring_view name; char32_t from{}, through{}; };
+constexpr std::array symbolTagList{
+    SymbolTag{L"arabic", 0x0600, 0x06ff}, SymbolTag{L"armenian", 0x0530, 0x058f},
+    SymbolTag{L"arrows", 0x2190, 0x21ff}, SymbolTag{L"box drawings", 0x2500, 0x257f},
+    SymbolTag{L"capital"}, SymbolTag{L"cyrillic", 0x0400, 0x052f}, SymbolTag{L"digit"},
+    SymbolTag{L"dingbats", 0x2700, 0x27bf}, SymbolTag{L"fraction"}, SymbolTag{L"geometric shapes", 0x25a0, 0x25ff},
+    SymbolTag{L"greek", 0x0370, 0x03ff}, SymbolTag{L"hebrew", 0x0590, 0x05ff},
+    SymbolTag{L"latin"}, SymbolTag{L"letter"}, SymbolTag{L"ligature"},
+    SymbolTag{L"mathematical operators", 0x2200, 0x22ff}, SymbolTag{L"punctuation", 0x2000, 0x206f},
+    SymbolTag{L"small"}
+};
+
+bool matchesName(std::wstring_view name, std::wstring_view filter, DWORD mode = FIND_FROMSTART) {
+    return filter.empty() || FindStringOrdinal(mode, name.data(), static_cast<int>(name.size()),
+        filter.data(), static_cast<int>(filter.size()), TRUE) >= 0;
+}
+} // namespace
+
 void Editor::filterSymbols() {
     const auto& filter = toolText_[static_cast<std::size_t>(ToolField::symbolFilter)];
+    const auto tag = std::find_if(symbolTagList.begin(), symbolTagList.end(), [&](const SymbolTag& tag) {
+        return tag.name.size() == filter.size() && matchesName(tag.name, filter);
+    });
     const auto matches = [&](std::size_t n) {
         const auto& symbol = symbols_[n];
-        return filter.empty() || FindStringOrdinal(FIND_FROMSTART, symbol.name.data(),
-            static_cast<int>(symbol.name.size()), filter.data(), static_cast<int>(filter.size()), TRUE) >= 0;
+        return matchesName(symbol.name, filter) ||
+            (tag != symbolTagList.end() && tag->from && symbol.code >= tag->from && symbol.code <= tag->through);
     };
     favoriteMatches_.clear();
     std::copy_if(favoriteSymbols_.begin(), favoriteSymbols_.end(), std::back_inserter(favoriteMatches_), matches);
@@ -216,6 +238,14 @@ bool Editor::toolbarWheel(WPARAM wParam, LPARAM lParam) {
     ScreenToClient(workspace_, &point);
     const auto layout = toolbarLayout();
     const auto delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    const auto tags = symbolTagBounds(layout);
+    if (PtInRect(&tags, point)) {
+        const auto rows = (tags.bottom - tags.top) / layout.unit(23);
+        const auto limit = std::max(0, static_cast<int>(symbolTags_->matches.size()) - static_cast<int>(rows));
+        symbolTags_->first = std::clamp(symbolTags_->first + (delta < 0 ? 1 : -1), 0, limit);
+        repaintGutter();
+        return true;
+    }
     const auto grid = panelClip(layout, toolControl(layout, Tool::symbols, ToolPart::grid));
     const auto panel = panelClip(layout, layout.panels[index(Tool::symbols)]);
     const auto symbolLimit = symbolScrollLimit(layout);
@@ -265,13 +295,8 @@ void Editor::drawSymbolGrid(HDC dc, const ToolLayout& layout, POINT pointer) {
         roundRect(dc, cap, u(6), pressed ? colors.hover : hot ? colors.selection : colors.canvas);
         if (symbolPreview_) glyph(*symbolPreview_, cap, symbolPreviewFont_, colors.ink);
     }
-    const auto describe = symbolPreview_ ? symbolPreview_ : hovered;
     auto name = layout.symbolName;
-    auto description = describe ? symbols_[*describe].name : L"No matching symbols";
-    if (describe) {
-        const auto shortcut = symbolShortcut(symbols_[*describe].code, settings_);
-        if (!shortcut.empty()) description += L" [" + shortcut + L"]";
-    }
+    const auto description = symbolDescription(layout, pointer);
     SetTextColor(dc, colors.muted);
     DrawTextW(dc, description.c_str(), static_cast<int>(description.size()), &name,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -355,6 +380,12 @@ void Editor::dragSymbol(std::size_t item) {
 bool Editor::toolbarContextMenu(POINT point) {
     const auto hit = toolHit(point);
     if (hit.part == ToolPart::none) return false;
+    if (hit.part == ToolPart::debugLog) {
+        toolbarPress(point);
+        ClientToScreen(workspace_, &point);
+        openSecondaryTextMenu(debugLog_, point);
+        return true;
+    }
     auto chosen = symbols_.size();
     if (hit.part == ToolPart::symbolPreview && symbolPreview_) chosen = *symbolPreview_;
     if (hit.part == ToolPart::grid) {
@@ -375,4 +406,129 @@ bool Editor::toolbarContextMenu(POINT point) {
     if (choice == copyCharacter) writeGridClipboard({text, {}});
     return true;
 }
+void Editor::suggestSymbolTags(bool all) {
+    const auto& filter = toolText_[static_cast<std::size_t>(ToolField::symbolFilter)];
+    symbolTags_.reset();
+    if (!all && (activeToolInput_ != ToolField::symbolFilter || filter.empty())) return;
+    SymbolTags suggestions;
+    for (std::size_t n = 0; n < symbolTagList.size(); ++n) {
+        if (all || (filter.size() < symbolTagList[n].name.size() && matchesName(symbolTagList[n].name, filter, FIND_STARTSWITH)))
+            suggestions.matches.push_back(n);
+    }
+    if (!suggestions.matches.empty()) symbolTags_ = std::move(suggestions);
+    repaintGutter();
+}
+
+void Editor::acceptSymbolTag(std::size_t tag) {
+    const auto input = toolInputs_[static_cast<std::size_t>(ToolField::symbolFilter)];
+    if (!input || tag >= symbolTagList.size()) return;
+    SetWindowTextW(input, symbolTagList[tag].name.data());
+    SendMessageW(input, EM_SETSEL, symbolTagList[tag].name.size(), -1);
+    symbolTags_.reset();
+    repaintGutter();
+}
+
+RECT Editor::symbolTagBounds(const ToolLayout& layout) const {
+    if (!symbolTags_) return {};
+    const auto field = panelClip(layout, toolControl(layout, Tool::symbols, ToolPart::filterField));
+    const auto panel = panelClip(layout, layout.panels[index(Tool::symbols)]);
+    if (IsRectEmpty(&field) || IsRectEmpty(&panel)) return {};
+    const auto row = layout.unit(23);
+    const auto count = std::min<LONG>({8, static_cast<LONG>(symbolTags_->matches.size()), (panel.bottom - field.bottom) / row});
+    if (count <= 0) return {};
+    return {field.left, field.bottom, panel.right - layout.unit(12), field.bottom + count * row};
+}
+
+bool Editor::symbolTagKey(UINT key, unsigned modifiers) {
+    if (!symbolTags_ && key == VK_DOWN && modifiers == alt) suggestSymbolTags(true);
+    if (!symbolTags_) return false;
+    auto& tags = *symbolTags_;
+    if (key == VK_ESCAPE) {
+        symbolTags_.reset();
+        repaintGutter();
+        return true;
+    }
+    if (key == VK_RETURN && !modifiers) {
+        acceptSymbolTag(tags.matches[tags.active]);
+        return true;
+    }
+    if ((key == VK_DOWN || key == VK_UP) && !modifiers) {
+        tags.active = std::clamp(tags.active + (key == VK_DOWN ? 1 : -1), 0, static_cast<int>(tags.matches.size()) - 1);
+        const auto layout = toolbarLayout();
+        const auto rect = symbolTagBounds(layout);
+        const auto rows = std::max(1L, (rect.bottom - rect.top) / layout.unit(23));
+        tags.first = std::clamp(tags.first, std::max(0, tags.active - static_cast<int>(rows) + 1), tags.active);
+        repaintGutter();
+        return true;
+    }
+    return key == VK_DOWN && modifiers == alt;
+}
+
+void Editor::drawSymbolTags(HDC dc, const ToolLayout& layout, POINT pointer) {
+    const auto box = symbolTagBounds(layout);
+    if (IsRectEmpty(&box)) return;
+    const auto saved = SaveDC(dc);
+    IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);
+    const auto& colors = palette();
+    const auto pitch = layout.unit(23);
+    fill(dc, box, colors.chrome);
+    SelectObject(dc, toolFont_);
+    SetBkMode(dc, TRANSPARENT);
+    const auto* tags = &*symbolTags_;
+    const auto hovered = PtInRect(&box, pointer) ? tags->first + (pointer.y - box.top) / pitch : tags->active;
+    auto y = box.top;
+    for (int n = tags->first; n < static_cast<int>(tags->matches.size()) && y < box.bottom; ++n, y += pitch) {
+        RECT row{box.left + 1, y + 1, box.right - 1, y + pitch};
+        if (n == hovered) fill(dc, row, colors.selection);
+        row.left += layout.unit(7);
+        SetTextColor(dc, n == hovered ? colors.accent : colors.ink);
+        const auto name = symbolTagList[tags->matches[n]].name;
+        DrawTextW(dc, name.data(), static_cast<int>(name.size()), &row, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+    SetDCBrushColor(dc, colors.line);
+    FrameRect(dc, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    RestoreDC(dc, saved);
+}
+
+std::wstring Editor::symbolDescription(const ToolLayout& layout, POINT point) const {
+    const auto describe = symbolPreview_ ? symbolPreview_ : symbolAt(layout, point);
+    if (!describe) return L"No matching symbols";
+    const auto& symbol = symbols_[*describe];
+    const auto shortcut = symbolShortcut(symbol.code, settings_);
+    return shortcut.empty() ? symbol.name : symbol.name + L" [" + shortcut + L"]";
+}
+
+void Editor::refreshSymbolTooltip(const ToolLayout& layout) {
+    if (!toolTips_) return;
+    auto bounds = panelClip(layout, layout.symbolName);
+    TOOLINFOW entry{};
+    entry.cbSize = sizeof(entry);
+    entry.hwnd = workspace_;
+    entry.uId = 62;
+    std::wstring description;
+    if (!IsRectEmpty(&bounds)) {
+        const auto dc = GetDC(workspace_);
+        if (dc) {
+            POINT pointer{};
+            GetCursorPos(&pointer);
+            ScreenToClient(workspace_, &pointer);
+            auto text = symbolDescription(layout, pointer);
+            const auto previous = SelectObject(dc, toolFont_);
+            SIZE extent{};
+            GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &extent);
+            SelectObject(dc, previous);
+            ReleaseDC(workspace_, dc);
+            if (extent.cx > bounds.right - bounds.left) description = std::move(text);
+        }
+    }
+    if (description.empty()) bounds = {};
+    entry.rect = bounds;
+    SendMessageW(toolTips_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&entry));
+    if (description != symbolTooltip_) {
+        symbolTooltip_ = std::move(description);
+        entry.lpszText = symbolTooltip_.data();
+        SendMessageW(toolTips_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&entry));
+    }
+}
+
 } // namespace slate

@@ -409,6 +409,7 @@ void Editor::initialize() {
     ReleaseDC(workspace_, dc);
     SetWindowPos(window_, settings_.pin ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    applyPalettes();
     applyThemePreference();
     reset();
     setCleanMode(settings_.defaultClean);
@@ -423,10 +424,11 @@ bool Editor::preTranslate(const MSG& message) {
     if (busy()) return true;
     const auto key = static_cast<UINT>(message.wParam);
     if (placementPrompt_ && (message.hwnd == edit_ || message.hwnd == window_)) return true;
-    if (std::find(toolInputs_.begin(), toolInputs_.end(), message.hwnd) != toolInputs_.end() && message.hwnd) {
+    if (message.hwnd && (message.hwnd == debugLog_ ||
+        std::find(toolInputs_.begin(), toolInputs_.end(), message.hwnd) != toolInputs_.end())) {
         if (!down) return false;
         const auto mods = modifiers();
-        for (const auto action : {Action::find, Action::replaceMatches, Action::insertSymbol})
+        for (const auto action : {Action::find, Action::replaceMatches, Action::insertSymbol, Action::newWindow})
             if (matches(settings_.keys[index(action)], key, mods)) return run(action);
         return toolKey(message.hwnd, key, mods);
     }
@@ -591,6 +593,16 @@ void Editor::updateTheme() {
     InvalidateRect(status_, nullptr, FALSE);
     InvalidateRect(workspace_, nullptr, FALSE);
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+void Editor::applyPalettes() {
+    for (std::size_t n = 0; n < settings_.themes.size(); ++n) appliedPalettes_[n] = settings_.themes[n].adjusted();
+}
+
+void Editor::repaintThemePreview(HWND dialog) {
+    constexpr UINT repaint = RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_UPDATENOW;
+    RedrawWindow(window_, nullptr, nullptr, repaint);
+    if (dialog) RedrawWindow(dialog, nullptr, nullptr, repaint);
 }
 
 void Editor::applyThemePreference() {
@@ -1066,7 +1078,9 @@ bool Editor::run(Action action) {
                 invalidateFolds();
                 if (priorDefault != settings_.defaultClean || (maximized_ && priorAuto != settings_.cleanOnMaximize))
                     cleanMode_ = settings_.defaultClean || (maximized_ && settings_.cleanOnMaximize);
+                applyPalettes();
                 applyThemePreference();
+                repaintThemePreview(nullptr);
                 saveSettings();
                 layout();
                 refreshChrome();
@@ -1127,7 +1141,7 @@ INT_PTR CALLBACK Editor::structureProc(HWND dialog, UINT message, WPARAM wParam,
 } // namespace slate
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_UPDOWN_CLASS};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_UPDOWN_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     const auto richEdit = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!richEdit) {

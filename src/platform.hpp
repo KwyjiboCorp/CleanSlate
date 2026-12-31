@@ -104,9 +104,48 @@ struct ToolbarSettings {
 
 enum class SoftBreakSpace { nonBreaking, zeroWidth, regular };
 
+struct Palette {
+    COLORREF canvas, chrome, paper, desk, ink, muted, line, hover, accent, selection;
+    COLORREF windowMenu, windowMenuInk, closeHover, closeInk, wrapTint, rangePreview, busyInk;
+    bool operator==(const Palette&) const = default;
+};
+inline constexpr Palette light{
+    RGB(250,249,247), RGB(243,241,237), RGB(255,254,250), RGB(234,232,226), RGB(40,39,36),
+    RGB(101,98,91), RGB(222,219,212), RGB(231,228,220), RGB(68,103,81), RGB(205,226,209),
+    RGB(40,42,40), RGB(236,238,236), RGB(178,45,50), RGB(255,255,255), RGB(214,218,241),
+    RGB(216,218,237), RGB(0,0,0)
+};
+inline constexpr Palette dark{
+    RGB(25,27,25), RGB(34,36,32), RGB(35,37,33), RGB(20,22,20), RGB(239,238,231),
+    RGB(183,185,172), RGB(56,59,51), RGB(50,55,46), RGB(164,202,173), RGB(59,87,65),
+    RGB(40,42,40), RGB(236,238,236), RGB(178,45,50), RGB(255,255,255), RGB(76,82,111),
+    RGB(79,78,105), RGB(255,255,255)
+};
+struct ThemeColor { const wchar_t* name; const wchar_t* key; COLORREF Palette::*value; };
+inline constexpr std::array themeColors{
+    ThemeColor{L"Workspace", L"Workspace", &Palette::canvas}, ThemeColor{L"Interface surface", L"Interface", &Palette::chrome},
+    ThemeColor{L"Page", L"Page", &Palette::paper}, ThemeColor{L"Page surround", L"PageSurround", &Palette::desk},
+    ThemeColor{L"Text", L"Text", &Palette::ink}, ThemeColor{L"Muted text", L"MutedText", &Palette::muted},
+    ThemeColor{L"Borders and guides", L"Borders", &Palette::line}, ThemeColor{L"Hover", L"Hover", &Palette::hover},
+    ThemeColor{L"Accent", L"Accent", &Palette::accent}, ThemeColor{L"Selection", L"Selection", &Palette::selection},
+    ThemeColor{L"Filename menu highlight", L"Filename", &Palette::windowMenu}, ThemeColor{L"Highlighted filename text", L"FilenameText", &Palette::windowMenuInk},
+    ThemeColor{L"Close button hover", L"CloseHover", &Palette::closeHover}, ThemeColor{L"Close button icon", L"CloseIcon", &Palette::closeInk},
+    ThemeColor{L"Wrapped placement tint", L"WrappedPlacement", &Palette::wrapTint}, ThemeColor{L"Section range indicator", L"SectionRange", &Palette::rangePreview},
+    ThemeColor{L"Busy pointer symbol", L"BusyPointer", &Palette::busyInk}
+};
+struct ThemeSettings {
+    Palette base;
+    int hue{}, brightness{}, contrast{};
+    [[nodiscard]] Palette adjusted() const;
+};
+[[nodiscard]] std::wstring colorHex(COLORREF color);
+[[nodiscard]] std::optional<COLORREF> parseColor(std::wstring_view text);
+
 struct Settings {
     bool dark{true};
     bool systemTheme{};
+    std::array<ThemeSettings, 2> themes{ThemeSettings{slate::light}, ThemeSettings{slate::dark}};
+    bool previewTheme{true};
     bool paged{};
     bool wrap{true};
     bool plainPageBreaks{};

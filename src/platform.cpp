@@ -1,5 +1,6 @@
 #include "platform.hpp"
 
+#include <cmath>
 #include <commdlg.h>
 #include <winspool.h>
 
@@ -52,7 +53,7 @@ const std::array<Command, actionCount> commands{{
     {L"EraseCells", L"Clear cells", {alt, VK_DELETE}, false},
     {L"LiquifyParagraphs", L"Liquify paragraphs", {}, false},
     {L"RewrapAll", L"Rewrap all paragraphs", {}, false},
-    {L"NewWindow", L"Open new window", {}, false},
+    {L"NewWindow", L"New window", {control | shift, 'N'}, true},
     {L"Revert", L"Revert to last save", {}, false},
     {L"Find", L"Find/Replace", {control, 'F'}, true},
     {L"Replace", L"Replace", {control, 'H'}, true},
@@ -283,6 +284,61 @@ void writeAnalysisRules(std::wostream& line, const StructureAnalysis& rules) {
 }
 } // namespace
 
+std::wstring colorHex(COLORREF color) {
+    constexpr wchar_t digits[] = L"0123456789ABCDEF";
+    std::wstring result = L"#000000";
+    const std::array channels{GetRValue(color), GetGValue(color), GetBValue(color)};
+    for (std::size_t n = 0; n < channels.size(); ++n) {
+        result[1 + n * 2] = digits[channels[n] >> 4];
+        result[2 + n * 2] = digits[channels[n] & 15];
+    }
+    return result;
+}
+
+std::optional<COLORREF> parseColor(std::wstring_view text) {
+    if (text.starts_with(L'#')) text.remove_prefix(1);
+    if (text.size() != 6) return {};
+    unsigned value = 0;
+    for (const auto digit : text) {
+        if (digit >= L'0' && digit <= L'9') value = value * 16 + (digit - L'0');
+        else if (digit >= L'a' && digit <= L'f') value = value * 16 + (digit - L'a' + 10);
+        else if (digit >= L'A' && digit <= L'F') value = value * 16 + (digit - L'A' + 10);
+        else return {};
+    }
+    return RGB(value >> 16, (value >> 8) & 255, value & 255);
+}
+
+Palette ThemeSettings::adjusted() const {
+    if (!hue && !brightness && !contrast) return base;
+    auto adjusted = base;
+    const auto gain = std::exp2(contrast / 50.0);
+    for (const auto& field : themeColors) {
+        const auto color = base.*field.value;
+        std::array channels{static_cast<double>(GetRValue(color)), static_cast<double>(GetGValue(color)),
+            static_cast<double>(GetBValue(color))};
+        const auto min = *std::min_element(channels.begin(), channels.end());
+        const auto max = *std::max_element(channels.begin(), channels.end());
+        const auto chroma = max - min;
+        if (chroma && hue) {
+            double sector = max == channels[0] ? (channels[1] - channels[2]) / chroma :
+                max == channels[1] ? 2 + (channels[2] - channels[0]) / chroma :
+                4 + (channels[0] - channels[1]) / chroma;
+            sector = std::fmod(sector + hue / 60.0 + 12.0, 6.0);
+            const auto part = chroma * (1 - std::abs(std::fmod(sector, 2.0) - 1));
+            const std::array values{
+                std::array{chroma, part, 0.0}, std::array{part, chroma, 0.0}, std::array{0.0, chroma, part},
+                std::array{0.0, part, chroma}, std::array{part, 0.0, chroma}, std::array{chroma, 0.0, part}};
+            channels = values[static_cast<std::size_t>(sector)];
+            for (auto& channel : channels) channel += min;
+        }
+        const auto channel = [&](double value) {
+            return static_cast<int>(std::lround(std::clamp((value - 127.5) * gain + 127.5 + brightness * 2.55, 0.0, 255.0)));
+        };
+        adjusted.*field.value = RGB(channel(channels[0]), channel(channels[1]), channel(channels[2]));
+    }
+    return adjusted;
+}
+
 Settings::Settings() {
     analysisPresets = {{L"Balanced", {}}};
     for (std::size_t i = 0; i < commands.size(); ++i) keys[i] = commands[i].shortcut;
@@ -297,7 +353,7 @@ Settings Settings::load(const std::filesystem::path& path) {
     if (!input) return settings;
     const std::string bytes(std::istreambuf_iterator<char>{input}, {});
     std::wistringstream lines(fromUtf8(bytes));
-    bool section = false, currentPresetList = false;
+    bool section = false, currentPresetList = false, newWindowShortcut = false;
     for (std::wstring line; std::getline(lines, line);) {
         line = trim(line);
         if (!line.empty() && line.front() == L'[') {
@@ -308,7 +364,26 @@ Settings Settings::load(const std::filesystem::path& path) {
         if (!section || equals == std::wstring::npos) continue;
         const auto name = trim(line.substr(0, equals));
         const auto value = trim(line.substr(equals + 1));
-        if (name == L"Theme") {
+        if (name.starts_with(L"ThemeLight") || name.starts_with(L"ThemeDark")) {
+            const bool lightTheme = name.starts_with(L"ThemeLight");
+            auto& theme = settings.themes[lightTheme ? 0 : 1];
+            const auto field = std::wstring_view(name).substr(lightTheme ? 10 : 9);
+            const auto setAdjustment = [&](int& result, int limit) {
+                wchar_t* end{};
+                const auto number = std::wcstol(value.c_str(), &end, 10);
+                if (end != value.c_str() && !*end) result = static_cast<int>(std::clamp(number, -static_cast<long>(limit),
+                    static_cast<long>(limit)));
+            };
+            if (field == L"Hue") setAdjustment(theme.hue, 180);
+            else if (field == L"Brightness") setAdjustment(theme.brightness, 100);
+            else if (field == L"Contrast") setAdjustment(theme.contrast, 100);
+            else if (const auto color = parseColor(value)) {
+                for (const auto& option : themeColors)
+                    if (field == option.key) theme.base.*option.value = *color;
+            }
+        }
+        else if (name == L"PreviewTheme") settings.previewTheme = value != L"Off";
+        else if (name == L"Theme") {
             settings.systemTheme = value == L"System";
             if (!settings.systemTheme) settings.dark = value != L"Light";
         }
@@ -433,9 +508,21 @@ Settings Settings::load(const std::filesystem::path& path) {
             }
             for (std::size_t i = 0; i < commands.size(); ++i) {
                 if (commands[i].configurable && name == commands[i].name) {
-                    if (const auto parsed = parseChord(value)) settings.keys[i] = *parsed;
+                    if (const auto parsed = parseChord(value)) {
+                        settings.keys[i] = *parsed;
+                        if (i == index(Action::newWindow)) newWindowShortcut = true;
+                    }
                     break;
                 }
+            }
+        }
+    }
+    if (!newWindowShortcut) {
+        const auto newWindow = index(Action::newWindow);
+        for (std::size_t n = 0; n < settings.keys.size(); ++n) {
+            if (n != newWindow && settings.keys[n] == settings.keys[newWindow]) {
+                settings.keys[newWindow] = {};
+                break;
             }
         }
     }
@@ -453,6 +540,19 @@ bool Settings::save(const std::filesystem::path& path) const {
     std::wstring changes;
     if (systemTheme) changes += L"Theme=System\r\n";
     else if (!dark) changes += L"Theme=Light\r\n";
+    if (!previewTheme) changes += L"PreviewTheme=Off\r\n";
+    for (std::size_t i = 0; i < themes.size(); ++i) {
+        const auto prefix = std::wstring(i ? L"ThemeDark" : L"ThemeLight");
+        const auto& theme = themes[i];
+        const auto& defaults = i ? slate::dark : slate::light;
+        for (const auto& field : themeColors) {
+            const auto color = theme.base.*field.value;
+            if (color != defaults.*field.value) changes += prefix + field.key + L"=" + colorHex(color) + L"\r\n";
+        }
+        if (theme.hue) changes += prefix + L"Hue=" + std::to_wstring(theme.hue) + L"\r\n";
+        if (theme.brightness) changes += prefix + L"Brightness=" + std::to_wstring(theme.brightness) + L"\r\n";
+        if (theme.contrast) changes += prefix + L"Contrast=" + std::to_wstring(theme.contrast) + L"\r\n";
+    }
     if (paged) changes += L"View=Paged\r\n";
     if (plainPageBreaks) changes += L"PlainPageBreaks=On\r\n";
     if (preserveInlineTabs) changes += L"PreserveInlineTabs=On\r\n";

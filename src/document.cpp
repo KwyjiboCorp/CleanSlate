@@ -598,6 +598,10 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
                 }
             }
         }
+        // A drop back into a single piece's vacated slot is a no-op. Reassembling
+        // a paragraph there would apply the removal rules to its own separator.
+        if (pieces.size() == 1 && !joinPrevious && !joinNext && cut.start <= target && target <= cut.end)
+            return std::nullopt;
         removed.push_back(cut);
     }
     auto payload = assembleFragments(text, pieces, combine, smart, mergeHyphenated, prefixes);

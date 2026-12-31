@@ -90,7 +90,7 @@ public:
         if (dc_) DeleteDC(dc_);
     }
 
-    void update(bool dark) {
+    void update(COLORREF color) {
         if (!mask_ || !pixels_) return;
         POINT point{};
         if (!GetCursorPos(&point)) return;
@@ -119,7 +119,9 @@ public:
             const auto base = base_[n];
             const auto blend = [&](unsigned shift) {
                 const auto channel = (base >> shift) & 0xffu;
-                return (channel * (255 - ink) + 127) / 255 + (shift == 24 || dark ? ink : 0);
+                const auto foreground = shift == 24 ? 255 : shift == 16 ? GetRValue(color) :
+                    shift == 8 ? GetGValue(color) : GetBValue(color);
+                return (channel * (255 - ink) + foreground * ink + 127) / 255;
             };
             pixels_[n] = (blend(24) << 24) | (blend(16) << 16) | (blend(8) << 8) | blend(0);
         }
@@ -185,7 +187,7 @@ void Editor::runTask(std::wstring label, const std::function<void(const Progress
         sprite.x = scale(sprite.x);
         sprite.y = scale(sprite.y);
         CursorAdornment busyCursor(window_, busyCursor_, sprite);
-        busyCursor.update(dark_);
+        busyCursor.update(palette().busyInk);
         auto progressPainted = GetTickCount64();
         while (WaitForSingleObject(event, 0) == WAIT_TIMEOUT) {
             if (MsgWaitForMultipleObjectsEx(1, &event, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED) break;
@@ -201,7 +203,7 @@ void Editor::runTask(std::wstring label, const std::function<void(const Progress
                     DispatchMessageW(&message);
                 }
             }
-            busyCursor.update(dark_);
+            busyCursor.update(palette().busyInk);
             const auto now = GetTickCount64();
             if (now - progressPainted >= 30) {
                 InvalidateRect(status_, nullptr, FALSE);

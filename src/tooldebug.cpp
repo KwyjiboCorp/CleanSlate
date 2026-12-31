@@ -13,6 +13,15 @@ void Editor::refreshDebugLog(const ToolLayout& layout) {
         key = SectionKey{structure.paragraphs[n].start, 1};
         if (sectionCycle_ && sectionCycle_->start == key->start) key = sectionCycle_;
     }
+    if (!debugLog_) {
+        debugLog_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+            0, 0, 0, 0, workspace_, nullptr, instance_, nullptr);
+        if (debugLog_) {
+            SetWindowSubclass(debugLog_, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            SetWindowSubclass(debugLog_, toolEditProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            SetWindowTextW(debugLog_, debugLogText_.c_str());
+        }
+    }
     if (key != debugSection_ || document_.revision() != debugRevision_ || debugLogText_.empty()) {
         debugRevision_ = document_.revision();
         debugSection_ = key;
@@ -54,10 +63,17 @@ void Editor::refreshDebugLog(const ToolLayout& layout) {
         const auto visible = panelClip(layout, layout.debugLog);
         if (!IsRectEmpty(&visible)) InvalidateRect(workspace_, &visible, FALSE);
     }
-    if (debugLog_ && IsWindowVisible(debugLog_)) {
+    if (debugLog_ && !IsRectEmpty(&layout.debugLog)) {
         placeToolEdit(debugLog_, layout.debugLog, layout);
         if (SendMessageW(debugLog_, WM_GETFONT, 0, 0) != reinterpret_cast<LRESULT>(toolFont_))
             SendMessageW(debugLog_, WM_SETFONT, reinterpret_cast<WPARAM>(toolFont_), TRUE);
+        const auto pad = layout.unit(4);
+        const RECT desired{pad, pad, layout.debugLog.right - layout.debugLog.left - pad,
+            layout.debugLog.bottom - layout.debugLog.top - pad};
+        if (!EqualRect(&desired, &debugEditRect_)) {
+            debugEditRect_ = desired;
+            SendMessageW(debugLog_, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&desired));
+        }
     }
 }
 

@@ -343,7 +343,7 @@ void Editor::drawRows(HDC dc, const RECT& body, std::size_t count, const Page* p
         const auto& plain = visiblePlain();
         const auto firstGridRow = page && placement_ ? (page->number - 1) * linesPerPage :
             page && rectangleActive() ? gridRowNumber(static_cast<std::size_t>(page - pages().data()), 0) : 0;
-        const auto wrapTint = dark_ ? RGB(76, 82, 111) : RGB(214, 218, 241);
+        const auto wrapTint = colors.wrapTint;
         for (auto line = lineAtY(dirty.top, body.top, count); line < count; ++line) {
             const auto y = body.top + pageUnit(static_cast<int>(line) * paperLine);
             if (y >= dirty.bottom) break;
