@@ -97,6 +97,7 @@ struct Snapshot {
 
 struct MovePreview {
     Snapshot snapshot;
+    Range insertedContent;
     struct Relocation {
         Range source;
         Offset destination;

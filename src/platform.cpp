@@ -309,31 +309,24 @@ std::optional<COLORREF> parseColor(std::wstring_view text) {
 }
 
 Palette ThemeSettings::adjusted() const {
-    if (!hue && !brightness && !contrast) return base;
+    if (!hue) return base;
     auto adjusted = base;
-    const auto gain = std::exp2(contrast / 50.0);
     for (const auto& field : themeColors) {
         const auto color = base.*field.value;
-        std::array channels{static_cast<double>(GetRValue(color)), static_cast<double>(GetGValue(color)),
-            static_cast<double>(GetBValue(color))};
-        const auto min = *std::min_element(channels.begin(), channels.end());
-        const auto max = *std::max_element(channels.begin(), channels.end());
+        const double red = GetRValue(color), green = GetGValue(color), blue = GetBValue(color);
+        const auto min = std::min({red, green, blue});
+        const auto max = std::max({red, green, blue});
         const auto chroma = max - min;
-        if (chroma && hue) {
-            double sector = max == channels[0] ? (channels[1] - channels[2]) / chroma :
-                max == channels[1] ? 2 + (channels[2] - channels[0]) / chroma :
-                4 + (channels[0] - channels[1]) / chroma;
-            sector = std::fmod(sector + hue / 60.0 + 12.0, 6.0);
-            const auto part = chroma * (1 - std::abs(std::fmod(sector, 2.0) - 1));
-            const std::array values{
-                std::array{chroma, part, 0.0}, std::array{part, chroma, 0.0}, std::array{0.0, chroma, part},
-                std::array{0.0, part, chroma}, std::array{part, 0.0, chroma}, std::array{chroma, 0.0, part}};
-            channels = values[static_cast<std::size_t>(sector)];
-            for (auto& channel : channels) channel += min;
-        }
-        const auto channel = [&](double value) {
-            return static_cast<int>(std::lround(std::clamp((value - 127.5) * gain + 127.5 + brightness * 2.55, 0.0, 255.0)));
-        };
+        if (!chroma) continue;
+        double sector = max == red ? (green - blue) / chroma :
+            max == green ? 2 + (blue - red) / chroma : 4 + (red - green) / chroma;
+        sector = std::fmod(sector + hue / 60.0 + 12.0, 6.0);
+        const auto part = chroma * (1 - std::abs(std::fmod(sector, 2.0) - 1));
+        const std::array values{
+            std::array{chroma, part, 0.0}, std::array{part, chroma, 0.0}, std::array{0.0, chroma, part},
+            std::array{0.0, part, chroma}, std::array{part, 0.0, chroma}, std::array{chroma, 0.0, part}};
+        const auto& channels = values[static_cast<std::size_t>(sector)];
+        const auto channel = [min](double value) { return static_cast<int>(std::lround(min + value)); };
         adjusted.*field.value = RGB(channel(channels[0]), channel(channels[1]), channel(channels[2]));
     }
     return adjusted;
@@ -368,15 +361,11 @@ Settings Settings::load(const std::filesystem::path& path) {
             const bool lightTheme = name.starts_with(L"ThemeLight");
             auto& theme = settings.themes[lightTheme ? 0 : 1];
             const auto field = std::wstring_view(name).substr(lightTheme ? 10 : 9);
-            const auto setAdjustment = [&](int& result, int limit) {
+            if (field == L"Hue") {
                 wchar_t* end{};
                 const auto number = std::wcstol(value.c_str(), &end, 10);
-                if (end != value.c_str() && !*end) result = static_cast<int>(std::clamp(number, -static_cast<long>(limit),
-                    static_cast<long>(limit)));
-            };
-            if (field == L"Hue") setAdjustment(theme.hue, 180);
-            else if (field == L"Brightness") setAdjustment(theme.brightness, 100);
-            else if (field == L"Contrast") setAdjustment(theme.contrast, 100);
+                if (end != value.c_str() && !*end) theme.hue = static_cast<int>(std::clamp(number, -180L, 180L));
+            }
             else if (const auto color = parseColor(value)) {
                 for (const auto& option : themeColors)
                     if (field == option.key) theme.base.*option.value = *color;
@@ -402,9 +391,9 @@ Settings Settings::load(const std::filesystem::path& path) {
             else if (value == L"PageWidth") settings.wrapSnap = WrapSnap::pageWidth;
         }
         else if (name == L"Header") {
-            if (value == L"Fade") settings.headerAnimation = HeaderAnimation::fade;
+            if (value == L"Gradual") settings.headerAnimation = HeaderAnimation::gradual;
             else if (value == L"Slide") settings.headerAnimation = HeaderAnimation::slide;
-            else settings.headerAnimation = HeaderAnimation::gradual;
+            else settings.headerAnimation = HeaderAnimation::fade;
         }
         else if (name == L"Pin") settings.pin = value == L"On";
         else if (name == L"ShowHandles") settings.showHandles = value == L"Always";
@@ -431,7 +420,8 @@ Settings Settings::load(const std::filesystem::path& path) {
             const auto offset = std::wcstol(value.c_str(), &end, 10);
             if (end != value.c_str() && !*end) settings.toolbar.offset = static_cast<int>(std::clamp(offset, 0L, 1000L));
         } else if (name == L"ToolPanelOutlines" && (value == L"On" || value == L"Off"))
-            settings.toolbar.outlined = value == L"On";
+            settings.interfaceStyle.panelOutlines = value == L"On";
+        else if (name == L"TransparentToolPanels") settings.interfaceStyle.transparentPanels = value != L"Off";
         else if (name == L"ToolbarOrder" || name == L"HiddenTools") {
             std::wistringstream tokens(value);
             std::array<bool, toolCount> seen{};
@@ -496,7 +486,7 @@ Settings Settings::load(const std::filesystem::path& path) {
                     settings.fadeRadius = static_cast<int>(std::clamp<long>(number, minFadeRadius, maxFadeRadius));
                 else if (name == L"ChromeHideDelayMs") settings.chromeDelayMs = static_cast<int>(std::clamp(number, 0L, 3600000L));
                 else if (name == L"ChromeFadeMs") settings.chromeFadeMs = static_cast<int>(std::clamp(number, 0L, 10000L));
-                else settings.chromeOpacityPercent = static_cast<int>(std::clamp(number, 10L, 100L));
+                else settings.interfaceStyle.opacity = static_cast<int>(std::clamp(number, 10L, 100L));
             }
         }
         else {
@@ -550,8 +540,6 @@ bool Settings::save(const std::filesystem::path& path) const {
             if (color != defaults.*field.value) changes += prefix + field.key + L"=" + colorHex(color) + L"\r\n";
         }
         if (theme.hue) changes += prefix + L"Hue=" + std::to_wstring(theme.hue) + L"\r\n";
-        if (theme.brightness) changes += prefix + L"Brightness=" + std::to_wstring(theme.brightness) + L"\r\n";
-        if (theme.contrast) changes += prefix + L"Contrast=" + std::to_wstring(theme.contrast) + L"\r\n";
     }
     if (paged) changes += L"View=Paged\r\n";
     if (plainPageBreaks) changes += L"PlainPageBreaks=On\r\n";
@@ -568,7 +556,7 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (wrapSnap == WrapSnap::pageWidth) changes += L"WrapSnap=PageWidth\r\n";
     if (wrapPadding != defaultWrapPadding) changes += L"WrapPadding=" + std::to_wstring(wrapPadding) + L"\r\n";
     if (wrapSnapOffset) changes += L"WrapSnapOffset=" + std::to_wstring(wrapSnapOffset) + L"\r\n";
-    if (headerAnimation == HeaderAnimation::fade) changes += L"Header=Fade\r\n";
+    if (headerAnimation == HeaderAnimation::gradual) changes += L"Header=Gradual\r\n";
     if (headerAnimation == HeaderAnimation::slide) changes += L"Header=Slide\r\n";
     if (pin) changes += L"Pin=On\r\n";
     if (showHandles) changes += L"ShowHandles=Always\r\n";
@@ -583,7 +571,7 @@ bool Settings::save(const std::filesystem::path& path) const {
     if (fadeRadius != defaultFadeRadius) changes += L"InterfaceFadeRadius=" + std::to_wstring(fadeRadius) + L"\r\n";
     if (chromeDelayMs != 600) changes += L"ChromeHideDelayMs=" + std::to_wstring(chromeDelayMs) + L"\r\n";
     if (chromeFadeMs != 310) changes += L"ChromeFadeMs=" + std::to_wstring(chromeFadeMs) + L"\r\n";
-    if (chromeOpacityPercent != 80) changes += L"ChromeOpacityPercent=" + std::to_wstring(chromeOpacityPercent) + L"\r\n";
+    if (interfaceStyle.opacity != InterfaceStyle{}.opacity) changes += L"ChromeOpacityPercent=" + std::to_wstring(interfaceStyle.opacity) + L"\r\n";
     for (std::size_t i = 0; i < selectionKeys.size(); ++i) {
         if (selectionCounts[i] == defaultCounts[i]) continue;
         const auto value = selectionCounts[i] == CountVisibility::hidden ? L"Off" :
@@ -594,7 +582,8 @@ bool Settings::save(const std::filesystem::path& path) const {
     else if (hierarchyScore == CountVisibility::always) changes += L"HierarchyScore=Always\r\n";
     if (toolbar.position == ToolbarPosition::workspaceEdge) changes += L"ToolbarPosition=WorkspaceEdge\r\n";
     if (toolbar.offset) changes += L"ToolbarOffset=" + std::to_wstring(toolbar.offset) + L"\r\n";
-    if (!toolbar.outlined) changes += L"ToolPanelOutlines=Off\r\n";
+    if (!interfaceStyle.panelOutlines) changes += L"ToolPanelOutlines=Off\r\n";
+    if (!interfaceStyle.transparentPanels) changes += L"TransparentToolPanels=Off\r\n";
     if (toolbar.order != ToolbarSettings{}.order) {
         changes += L"ToolbarOrder=";
         for (const auto tool : toolbar.order) {

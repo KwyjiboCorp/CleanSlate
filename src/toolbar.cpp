@@ -222,6 +222,11 @@ LRESULT CALLBACK Editor::toolEditProc(HWND input, UINT message, WPARAM wParam, L
     const auto editor = reinterpret_cast<Editor*>(data);
     if (message == WM_NCDESTROY) RemoveWindowSubclass(input, toolEditProc, subclass);
     if (message == WM_MOUSEWHEEL && editor->toolbarWheel(wParam, lParam)) return 0;
+    if (message == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, input, 0};
+        TrackMouseEvent(&track);
+    }
+    if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE) editor->updateToolbarPointer();
     if (message == WM_KEYDOWN && wParam == VK_ESCAPE && input == editor->debugLog_) {
         SetFocus(editor->edit_);
         return 0;
@@ -353,9 +358,6 @@ void Editor::refreshToolbar() {
 
 void Editor::toolbarTick() {
     if (!workspace_ || !IsWindowVisible(workspace_)) return;
-    POINT pointer{};
-    GetCursorPos(&pointer);
-    ScreenToClient(workspace_, &pointer);
     if (activeToolInput_ && GetFocus() != toolInputs_[static_cast<std::size_t>(*activeToolInput_)]) {
         releaseToolInput(false);
         refreshToolbar();
@@ -364,27 +366,39 @@ void Editor::toolbarTick() {
         ShowWindow(debugLog_, SW_HIDE);
         repaintGutter();
     }
-    const bool pointerMoved = !toolbarPointer_ || toolbarPointer_->x != pointer.x || toolbarPointer_->y != pointer.y;
-    const bool debugOpen = tools_[index(Tool::debug)].open;
-    if (!pointerMoved && !debugOpen) return;
+    if (tools_[index(Tool::debug)].open) refreshDebugLog(toolbarLayout());
+}
+
+std::optional<POINT> Editor::toolbarPointer() const {
+    POINT point{};
+    if (!workspace_ || !GetCursorPos(&point)) return {};
+    const auto under = WindowFromPoint(point);
+    if (under != window_ && !IsChild(window_, under)) return {};
+    ScreenToClient(workspace_, &point);
+    return point;
+}
+
+void Editor::updateToolbarPointer() {
+    const auto point = toolbarPointer();
+    const auto previous = toolbarPointer_;
+    if (!point && !previous) return;
+    if (point && previous && point->x == previous->x && point->y == previous->y) return;
+    toolbarPointer_ = point;
     const auto layout = toolbarLayout();
-    if (debugOpen) refreshDebugLog(layout);
-    if (!pointerMoved) return;
-    refreshSymbolTooltip(layout);
     const auto radius = interfaceFadeRadius();
-    const auto affected = [&](RECT rect) {
-        return !IsRectEmpty(&rect) && (proximity(rect, pointer, radius) > 0.0 ||
-            (toolbarPointer_ && proximity(rect, *toolbarPointer_, radius) > 0.0));
+    const auto invalidate = [&](RECT paint, RECT hit, int distance, auto fade) {
+        if (IsRectEmpty(&paint) || IsRectEmpty(&hit)) return;
+        if ((point && fade(hit, *point, distance) > 0) || (previous && fade(hit, *previous, distance) > 0))
+            InvalidateRect(workspace_, &paint, FALSE);
     };
-    if (affected(layout.handle)) InvalidateRect(workspace_, &layout.handle, FALSE);
-    if (affected(layout.columnScroll.thumb)) InvalidateRect(workspace_, &layout.columnScroll.thumb, FALSE);
+    invalidate(layout.handle, layout.handleHit, radius, proximity);
+    invalidate(layout.columnScroll.thumb, layout.columnScroll.thumb, radius / 2, proximity);
     for (const auto tool : settings_.toolbar.order) {
-        const auto rect = panelClip(layout, layout.panels[index(tool)]);
-        const auto& button = layout.buttons[index(tool)];
-        if (affected(rect)) InvalidateRect(workspace_, &rect, FALSE);
-        if (!IsRectEmpty(&button) && (affected(button) || affected(rect))) InvalidateRect(workspace_, &button, FALSE);
+        const auto n = index(tool);
+        const auto panel = panelClip(layout, layout.panels[n]);
+        invalidate(panel, panel, radius, proximity);
+        invalidate(layout.buttons[n], layout.buttonHits[n], radius, proximity);
     }
-    toolbarPointer_ = pointer;
 }
 
 void Editor::focusToolInput(ToolField field) {
@@ -738,11 +752,8 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
         line(-3, -3, 4, 4);
         line(-3, 3, 4, -4);
     } else if (part == ToolPart::symbolTags) {
-        const POINT points[]{{x + d(-4), y + d(-2)}, {x + d(4), y + d(-2)}, {x, y + d(3)}};
-        SetDCBrushColor(dc, ink);
-        const auto brush = SelectObject(dc, GetStockObject(DC_BRUSH));
-        Polygon(dc, points, 3);
-        SelectObject(dc, brush);
+        line(-3, -2, 0, 2);
+        line(0, 2, 4, -3);
     } else if (part == ToolPart::expandReplace) {
         const int angle = replaceExpanded_ ? -1 : 1;
         line(-4, -2 * angle, 0, 2 * angle);
@@ -755,9 +766,7 @@ void Editor::drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORR
 
 void Editor::drawToolbar(HDC dc) {
     const auto layout = toolbarLayout();
-    POINT pointer{};
-    GetCursorPos(&pointer);
-    ScreenToClient(workspace_, &pointer);
+    const auto pointer = toolbarPointer().value_or(POINT{-10000, -10000});
     const auto colors = palette();
     const auto radius = interfaceFadeRadius();
     const auto draw = [&](RECT rect, double intensity, auto render) {
@@ -790,13 +799,16 @@ void Editor::drawToolbar(HDC dc) {
         const auto panel = panelClip(layout, layout.panels[index(tool)]);
         if (IsRectEmpty(&panel)) continue;
         const auto fade = panelFade(tool, panel, pointer);
-        draw(panel, fade * settings_.chromeOpacityPercent / 100.0,
-            [&](HDC surface) { fill(surface, panel, colors.chrome); });
+        const auto& style = interfaceStyle();
+        const auto opacity = style.transparentPanels ? style.opacity / 100.0 : 1.0;
+        draw(panel, fade * opacity, [&](HDC surface) { fill(surface, panel, colors.chrome); });
         draw(panel, fade, [&](HDC surface) { drawToolPanel(surface, layout, tool, pointer); });
     }
     const auto& scroll = layout.columnScroll;
-    if (scroll.limit)
-        fill(dc, scroll.thumb, panelScrollGrab_ || PtInRect(&scroll.track, pointer) ? colors.accent : colors.muted);
+    if (scroll.limit) {
+        const auto fade = panelScrollGrab_ ? 1.0 : proximity(scroll.thumb, pointer, radius / 2);
+        draw(scroll.thumb, fade, [&](HDC surface) { fill(surface, scroll.thumb, colors.line); });
+    }
     const auto handle = layout.handle;
     const bool handleHot = toolbarGrab_ || PtInRect(&layout.handleHit, pointer);
     draw(handle, handleHot ? 1.0 : proximity(layout.handleHit, pointer, radius), [&](HDC surface) {
@@ -805,13 +817,10 @@ void Editor::drawToolbar(HDC dc) {
     });
     for (const auto tool : settings_.toolbar.order) {
         const auto rect = layout.buttons[index(tool)];
-        const auto panel = layout.panels[index(tool)];
-        const auto open = tools_[index(tool)].open && !IsRectEmpty(&panel);
+        const auto open = tools_[index(tool)].open;
         const auto hit = layout.buttonHits[index(tool)];
         const bool hot = PtInRect(&hit, pointer);
-        const auto visible = panelClip(layout, panel);
-        draw(rect, hot ? 1.0 : open ? panelFade(tool, IsRectEmpty(&visible) ? panel : visible, pointer) :
-            proximity(hit, pointer, radius), [&](HDC surface) {
+        draw(rect, proximity(hit, pointer, radius), [&](HDC surface) {
             if (hot || open) {
                 const auto active = RGB((GetRValue(colors.canvas) + GetRValue(colors.line)) / 2,
                     (GetGValue(colors.canvas) + GetGValue(colors.line)) / 2,
@@ -828,7 +837,7 @@ void Editor::drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT po
     const auto rect = layout.panels[index(tool)];
     const auto colors = palette();
     const auto u = [&](int size) { return layout.unit(size); };
-    if (settings_.toolbar.outlined) {
+    if (interfaceStyle().panelOutlines) {
         const auto brush = CreateSolidBrush(colors.line);
         FrameRect(dc, &rect, brush);
         DeleteObject(brush);
@@ -869,14 +878,16 @@ void Editor::drawToolPanel(HDC dc, const ToolLayout& layout, Tool tool, POINT po
         }
     } else if (tool == Tool::symbols) {
         const auto clear = toolControl(layout, tool, ToolPart::clearFilter);
+        const auto tags = toolControl(layout, tool, ToolPart::symbolTags);
         if (!IsRectEmpty(&clear)) fill(dc, clear, colors.canvas);
+        if (!IsRectEmpty(&tags)) fill(dc, tags, colors.canvas);
         field(ToolField::symbolFilter, L"Filter by name or tag");
         button(ToolPart::symbolTags, {}, symbolTags_.has_value());
         button(ToolPart::clearFilter);
         drawSymbolGrid(dc, layout, pointer);
     } else {
         fill(dc, layout.debugLog, colors.canvas);
-        if (debugLog_ && !IsWindowVisible(debugLog_)) paintSecondaryEdit(dc, debugLog_, layout.debugLog, false);
+        if (debugLog_ && !IsWindowVisible(debugLog_)) paintSecondaryEdit(dc, debugLog_, layout.debugLog);
         button(ToolPart::debugOptions);
     }
 }

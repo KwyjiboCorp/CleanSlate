@@ -218,7 +218,11 @@ LRESULT Editor::windowMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         break;
     }
+    case WM_NCMOUSEMOVE:
+        updateToolbarPointer();
+        break;
     case WM_MOUSEMOVE:
+        updateToolbarPointer();
         if (resize_) {
             POINT screen{};
             GetCursorPos(&screen);
@@ -601,8 +605,10 @@ void Editor::applyPalettes() {
 
 void Editor::repaintThemePreview(HWND dialog) {
     constexpr UINT repaint = RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE | RDW_UPDATENOW;
-    RedrawWindow(window_, nullptr, nullptr, repaint);
-    if (dialog) RedrawWindow(dialog, nullptr, nullptr, repaint);
+    positionChrome();
+    InvalidateRect(window_, nullptr, FALSE);
+    paintChrome();
+    if (dialog) RedrawWindow(dialog, nullptr, nullptr, repaint | RDW_FRAME);
 }
 
 void Editor::applyThemePreference() {
@@ -1080,12 +1086,12 @@ bool Editor::run(Action action) {
                     cleanMode_ = settings_.defaultClean || (maximized_ && settings_.cleanOnMaximize);
                 applyPalettes();
                 applyThemePreference();
-                repaintThemePreview(nullptr);
                 saveSettings();
                 layout();
                 refreshChrome();
                 synchronize(false);
             }
+            repaintThemePreview(nullptr);
             break;
         }
         case Action::find: openTool(Tool::find); break;

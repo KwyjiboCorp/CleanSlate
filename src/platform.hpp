@@ -89,7 +89,6 @@ enum class ToolbarPosition { followWrapping, workspaceEdge };
 struct ToolbarSettings {
     ToolbarPosition position{ToolbarPosition::followWrapping};
     int offset{};
-    bool outlined{true};
     std::array<Tool, toolCount> order = [] {
         std::array<Tool, toolCount> result{};
         for (std::size_t n = 0; n < result.size(); ++n) result[n] = static_cast<Tool>(n);
@@ -135,11 +134,18 @@ inline constexpr std::array themeColors{
 };
 struct ThemeSettings {
     Palette base;
-    int hue{}, brightness{}, contrast{};
+    int hue{};
     [[nodiscard]] Palette adjusted() const;
 };
 [[nodiscard]] std::wstring colorHex(COLORREF color);
 [[nodiscard]] std::optional<COLORREF> parseColor(std::wstring_view text);
+
+struct InterfaceStyle {
+    int opacity{80};
+    bool panelOutlines{true};
+    bool transparentPanels{true};
+    bool operator==(const InterfaceStyle&) const = default;
+};
 
 struct Settings {
     bool dark{true};
@@ -157,7 +163,7 @@ struct Settings {
     WrapSnap wrapSnap{WrapSnap::adjust};
     int wrapPadding{defaultWrapPadding};
     int wrapSnapOffset{};
-    HeaderAnimation headerAnimation{HeaderAnimation::gradual};
+    HeaderAnimation headerAnimation{HeaderAnimation::fade};
     bool pin{};
     bool showHandles{};
     bool hideHeader{true};
@@ -171,7 +177,7 @@ struct Settings {
     int fadeRadius{defaultFadeRadius};
     int chromeDelayMs{600};
     int chromeFadeMs{310};
-    int chromeOpacityPercent{80};
+    InterfaceStyle interfaceStyle;
     BusyCursorSettings busyCursor;
     std::array<CountVisibility, selectionCount> selectionCounts{defaultCounts};
     CountVisibility hierarchyScore{CountVisibility::selection};

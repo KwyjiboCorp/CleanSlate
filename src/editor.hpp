@@ -408,12 +408,14 @@ private:
     void animateRoll();
     std::array<Palette, 2> appliedPalettes_{light, dark};
     std::optional<Palette> themePreview_;
+    std::optional<InterfaceStyle> interfacePreview_;
+    const InterfaceStyle& interfaceStyle() const { return interfacePreview_ ? *interfacePreview_ : settings_.interfaceStyle; }
     const Palette& palette() const { return themePreview_ ? *themePreview_ : appliedPalettes_[dark_ ? 1 : 0]; }
     void applyPalettes();
     void repaintThemePreview(HWND dialog);
     void openSecondaryTextMenu(HWND input, POINT screen);
     static LRESULT CALLBACK secondaryEditProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
-    void paintSecondaryEdit(HDC, HWND, RECT, bool framed) const;
+    void paintSecondaryEdit(HDC, HWND, RECT) const;
     int interfaceFadeRadius() const { return scale(settings_.fadeRadius); }
     void initialize();
     void updateFonts();
@@ -658,6 +660,8 @@ private:
     void drawToolGlyph(HDC dc, RECT bounds, ToolPart part, Tool tool, COLORREF ink) const;
     void refreshToolbar();
     void toolbarTick();
+    void updateToolbarPointer();
+    std::optional<POINT> toolbarPointer() const;
     bool toolbarPress(POINT point);
     bool toolbarWheel(WPARAM wParam, LPARAM lParam);
     void focusToolInput(ToolField field);
@@ -690,21 +694,22 @@ private:
     void renderStatus();
     void renderWorkspace();
     void drawPage(HDC dc, std::size_t index, const Page& page);
-    void drawPlainPageBreaks(HDC dc);
+    struct FoldPageCount { POINT origin; std::wstring text; };
+    void drawPlainPageBreaks(HDC dc, std::vector<FoldPageCount>& counts);
     std::optional<SectionKey> drawFoldBlocks(HDC dc, const RECT& body, const Page* page,
                                             std::optional<POINT> hit = {}) const;
     COLORREF foldBlockColor() const;
     std::optional<SectionKey> foldBlockAt(POINT point) const;
     void drawDragBlocks(HDC dc);
     std::vector<RECT> dragBlockBounds(const Projection& view, const std::vector<CanvasRow>& rows,
-                                     const std::vector<Page>& pages, const Spread& spread) const;
+                                     const std::vector<Page>& pages, const Spread& spread, std::span<const Range> held) const;
     void drawRows(HDC dc, const RECT& body, std::size_t count, const Page* page);
     RECT caretBox() const;
     void drawProjectedRow(HDC dc, const Projection& view, Range row, int x, int y, int pitch,
                           std::span<const Range> selected = {}, bool hyphen = false,
                           std::optional<COLORREF> selectionColor = {}) const;
     void repaintGutter();
-    void drawHandles(HDC dc);
+    void drawHandles(HDC dc, std::span<const FoldPageCount> counts);
     void drawDrag(HDC dc, bool floating);
     void repaintHandles();
     void refreshProjection();

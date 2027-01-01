@@ -670,6 +670,7 @@ std::optional<MovePreview> Document::previewSplice(std::span<const ParagraphFrag
             move.relocations.push_back(offset);
         }
         output.append(payload.text, trimmed, std::wstring::npos);
+        move.insertedContent = {destination, output.size()};
         move.selectionRanges.push_back({carrySeparator ? start : destination, output.size()});
         padAfter = !joined;
         joinAfter = joined && smart;

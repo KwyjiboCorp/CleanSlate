@@ -36,17 +36,13 @@ void Editor::openSecondaryTextMenu(HWND input, POINT screen) {
     InvalidateRect(input, nullptr, FALSE);
 }
 
-void Editor::paintSecondaryEdit(HDC dc, HWND input, RECT box, bool framed) const {
+void Editor::paintSecondaryEdit(HDC dc, HWND input, RECT box) const {
     const auto& colors = palette();
     const auto saved = SaveDC(dc);
     if (!saved) return;
     IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);
     fill(dc, box, colors.canvas);
     const auto focus = GetFocus() == input;
-    if (framed) {
-        SetDCBrushColor(dc, focus ? colors.accent : colors.line);
-        FrameRect(dc, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    }
     SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(input, WM_GETFONT, 0, 0)));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, IsWindowEnabled(input) ? colors.ink : colors.muted);
@@ -105,6 +101,42 @@ LRESULT CALLBACK Editor::secondaryEditProc(HWND input, UINT message, WPARAM wPar
         RemoveWindowSubclass(input, secondaryEditProc, id);
         return DefSubclassProc(input, message, wParam, lParam);
     }
+    if (framed && message == WM_NCCALCSIZE) {
+        const auto result = DefSubclassProc(input, message, wParam, lParam);
+        auto& client = wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0] : *reinterpret_cast<RECT*>(lParam);
+        const auto dc = GetDC(input);
+        if (!dc) return result;
+        const auto font = reinterpret_cast<HFONT>(SendMessageW(input, WM_GETFONT, 0, 0));
+        const auto previous = font ? SelectObject(dc, font) : nullptr;
+        TEXTMETRICW metrics{};
+        GetTextMetricsW(dc, &metrics);
+        if (previous) SelectObject(dc, previous);
+        ReleaseDC(input, dc);
+        const auto padding = std::max<LONG>(2, client.bottom - client.top - metrics.tmHeight);
+        client.top += padding / 2;
+        client.bottom -= padding - padding / 2;
+        ++client.left;
+        --client.right;
+        return result;
+    }
+    if (framed && message == WM_NCPAINT) {
+        RECT whole{}, client{};
+        GetWindowRect(input, &whole);
+        GetClientRect(input, &client);
+        MapWindowPoints(input, nullptr, reinterpret_cast<POINT*>(&client), 2);
+        OffsetRect(&client, -whole.left, -whole.top);
+        OffsetRect(&whole, -whole.left, -whole.top);
+        const auto dc = GetWindowDC(input);
+        if (dc) {
+            ExcludeClipRect(dc, client.left, client.top, client.right, client.bottom);
+            const auto& colors = editor->palette();
+            fill(dc, whole, colors.canvas);
+            SetDCBrushColor(dc, GetFocus() == input ? colors.accent : colors.line);
+            FrameRect(dc, &whole, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            ReleaseDC(input, dc);
+        }
+        return 0;
+    }
     if (message == WM_CONTEXTMENU) {
         editor->openSecondaryTextMenu(input, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         return 0;
@@ -119,13 +151,20 @@ LRESULT CALLBACK Editor::secondaryEditProc(HWND input, UINT message, WPARAM wPar
         const auto dc = message == WM_PAINT ? BeginPaint(input, &ps) : reinterpret_cast<HDC>(wParam);
         RECT bounds{};
         GetClientRect(input, &bounds);
-        editor->paintSecondaryEdit(dc, input, bounds, framed);
+        editor->paintSecondaryEdit(dc, input, bounds);
         if (message == WM_PAINT) EndPaint(input, &ps);
         return 0;
     }
     const auto result = DefSubclassProc(input, message, wParam, lParam);
     switch (message) {
-    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE: case WM_SIZE: case WM_SETTEXT: case WM_SETFONT:
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE:
+        RedrawWindow(input, nullptr, nullptr, RDW_INVALIDATE | (framed ? RDW_FRAME : 0));
+        break;
+    case WM_SETFONT:
+        if (framed) SetWindowPos(input, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        break;
+    case WM_SIZE: case WM_SETTEXT:
     case WM_KEYDOWN: case WM_CHAR: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
     case WM_HSCROLL: case WM_VSCROLL: case EM_SETSEL: case EM_SETRECTNP: case EM_REPLACESEL: case EM_SCROLL:
     case WM_CUT: case WM_PASTE: case WM_CLEAR: case WM_UNDO:

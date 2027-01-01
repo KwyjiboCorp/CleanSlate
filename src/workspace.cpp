@@ -876,6 +876,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
     case WM_MBUTTONUP:
         return 0;
     case WM_MOUSEMOVE: {
+        updateToolbarPointer();
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (toolbarMove(point)) return 0;
         if (symbolScrollGrab_) scrollSymbolsToPointer(point);
@@ -906,6 +907,7 @@ LRESULT Editor::workspaceMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        updateToolbarPointer();
         repaintHandles();
         return 0;
     case WM_LBUTTONUP:
@@ -1388,7 +1390,7 @@ void Editor::drawProjectedRow(HDC dc, const Projection& view, Range row, int x, 
     SetTextColor(dc, ink);
 }
 
-void Editor::drawPlainPageBreaks(HDC dc) {
+void Editor::drawPlainPageBreaks(HDC dc, std::vector<FoldPageCount>& counts) {
     if (plain_.rows.empty() || (!settings_.plainPageBreaks && document_.pageBreaks().empty())) return;
     const auto body = plainBody();
     const auto first = lineAtY(canvasTop(), body.top, plain_.rows.size());
@@ -1423,8 +1425,9 @@ void Editor::drawPlainPageBreaks(HDC dc) {
             SetTextColor(dc, ink);
             const auto cell = std::max(1, advance_);
             const auto remainder = ((left - body.left) % cell + cell) % cell;
-            const auto label = L"+" + std::to_wstring(additional);
-            TextOutW(dc, left + (cell - remainder) % cell, y + scale(1), label.c_str(), static_cast<int>(label.size()));
+            const auto& count = counts.emplace_back(POINT{left + (cell - remainder) % cell, y + scale(1)},
+                L"+" + std::to_wstring(additional));
+            TextOutW(dc, count.origin.x, count.origin.y, count.text.c_str(), static_cast<int>(count.text.size()));
             SelectObject(dc, prior);
         }
         return true;
@@ -1534,7 +1537,7 @@ std::optional<SectionKey> Editor::foldBlockAt(POINT point) const {
     return sheet ? drawFoldBlocks(nullptr, pageBody(*sheet), &pages()[*sheet], point) : std::nullopt;
 }
 
-void Editor::drawHandles(HDC dc) {
+void Editor::drawHandles(HDC dc, std::span<const FoldPageCount> counts) {
     const auto handles = visibleHandles();
     if (handles.empty()) return;
     POINT pointer{};
@@ -1550,7 +1553,23 @@ void Editor::drawHandles(HDC dc) {
                 if (!IsRectEmpty(&area)) roundRect(dc, area, scale(7), colors.hover);
             }
         } else {
-            roundRect(dc, handleHighlight(section, 0, hovered->higher), scale(7), colors.hover);
+            const auto area = handleHighlight(section, 0, hovered->higher);
+            roundRect(dc, area, scale(7), colors.hover);
+            if (hovered->higher && !counts.empty() && !IsRectEmpty(&area)) {
+                if (const auto rounded = CreateRoundRectRgn(area.left, area.top, area.right, area.bottom, scale(7), scale(7))) {
+                    const auto saved = SaveDC(dc);
+                    if (saved) {
+                        ExtSelectClipRgn(dc, rounded, RGN_AND);
+                        SelectObject(dc, editFont_);
+                        SetTextColor(dc, colors.canvas);
+                        SetBkMode(dc, TRANSPARENT);
+                        for (const auto& count : counts)
+                            TextOutW(dc, count.origin.x, count.origin.y, count.text.c_str(), static_cast<int>(count.text.size()));
+                        RestoreDC(dc, saved);
+                    }
+                    DeleteObject(rounded);
+                }
+            }
         }
     }
     const auto fade = [](COLORREF from, COLORREF to, double ratio) {
@@ -1592,6 +1611,7 @@ void Editor::renderWorkspace() {
     auto dc = interpolate ? autoscrollBuffer_.dc : paint.dc;
     const auto scene = interpolate ? SaveDC(dc) : 0;
     const auto color = palette();
+    std::vector<FoldPageCount> counts;
     const auto drawGuides = [&](HDC target) {
         const auto grip = marginGrip();
         const auto x = (grip.left + grip.right) / 2;
@@ -1620,7 +1640,7 @@ void Editor::renderWorkspace() {
         if (!interpolate) drawGuides(dc);
         if (!drag_ || !drag_->moved) {
             const auto body = plainBody();
-            if (!placement_) drawPlainPageBreaks(dc);
+            if (!placement_) drawPlainPageBreaks(dc, counts);
             drawRows(dc, body, visiblePlain().rows.size(), nullptr);
         }
     }
@@ -1650,7 +1670,7 @@ void Editor::renderWorkspace() {
             DeleteObject(brush);
             RestoreDC(dc, saved);
         }
-        drawHandles(dc);
+        drawHandles(dc, counts);
     }
     drawDrag(dc, false);
     if (interpolate) {

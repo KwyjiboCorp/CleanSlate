@@ -611,6 +611,11 @@ void manualPageBreaksAndEmptyLineScores() {
     require(moved && moved->snapshot.text == L"Before\n\n\n\n\nAfter\n\nHeld",
         "Moving the paragraph elsewhere retains the blank lines on both sides of the source");
 
+    const auto section = document.previewSplice(pieces, document.text().size(), true, true, true);
+    require(section && section->selectionRanges.front().start < section->insertedContent.start &&
+        segment(section->snapshot.text, section->insertedContent) == L"Held",
+        "A section drop preview starts at the moved text below its carried separator");
+
     document.reset(L"A\n\t\n\t\t\nB\n\t \t\nC");
     const auto& structure = document.structure();
     require(structure.paragraphs.size() == 2 && structure.boundaries[0].strength == 2,

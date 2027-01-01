@@ -56,7 +56,7 @@ std::vector<Range> Editor::dragSections(const MovePreview* move) const {
     for (const auto& fold : folded_) add(fold.range());
     if (drag_->compact) for (const auto group : drag_->groups) add(group);
     if (drag_->autoCompact && !drag_->compact) {
-        if (move) sections.push_back(move->selectionRanges.front());
+        if (move) sections.push_back(move->insertedContent);
         else for (const auto& piece : drag_->pieces) add(piece.source);
     }
     return sections;
@@ -162,7 +162,10 @@ void Editor::rebuildDrag(bool compact) {
     }
     const auto rows = canvasRows(document_.text(), drag.view, drag.pages, drag.spread);
     drag.rowCount = rows.size();
-    drag.foldBlocks = dragBlockBounds(drag.view, rows, drag.pages, drag.spread);
+    std::vector<Range> held;
+    for (const auto& piece : drag.pieces) held.push_back(piece.source);
+    held = mergeRanges(std::move(held));
+    drag.foldBlocks = dragBlockBounds(drag.view, rows, drag.pages, drag.spread, held);
     const auto destinationOffset = drag.destination < drag.dropOffsets.size() ?
         std::optional{drag.dropOffsets[drag.destination]} : std::nullopt;
     drag.targets.clear();
@@ -273,6 +276,7 @@ void Editor::retargetDrag(std::size_t destination) {
             settings_.workflow.combinePartial, settings_.workflow.smartMerge, false, false,
             settings_.workflow.mergeHyphenatedBreaks) : std::nullopt;
     std::vector<CanvasRow> positions;
+    Range target{};
     Projection after;
     drag.snapTo = drag.heldOrigin;
     drag.placeholders.clear();
@@ -287,10 +291,12 @@ void Editor::retargetDrag(std::size_t destination) {
             drag.targetSpread = arrangePages(drag.targetPages, canvasWidth_);
         }
         positions = canvasRows(text, after, drag.targetPages, drag.targetSpread);
-        drag.targetFoldBlocks = dragBlockBounds(after, positions, drag.targetPages, drag.targetSpread);
-        const auto inserted = drag.preview->selectionRanges.front();
-        const Range target{after.toDisplay(inserted.start), after.toDisplay(inserted.end)};
-        drag.snapTo = rowPoint(positions, after.toDisplay(drag.preview->map(drag.pieces.front().source.start)));
+        // The carried separator remains in the layout. The slot begins at the
+        // visible body, where the floating preview will settle.
+        const auto body = drag.preview->insertedContent;
+        drag.targetFoldBlocks = dragBlockBounds(after, positions, drag.targetPages, drag.targetSpread, std::array{body});
+        target = {after.toDisplay(body.start), after.toDisplay(body.end)};
+        drag.snapTo = rowPoint(positions, target.start);
         const int pitch = plainLine_;
         const int width = settings_.paged ? pageUnit(paperWidth - 2 * paperMargin) :
             canvasWidth_ - marginOffset() - scale(gutterWidth + 26);
@@ -340,8 +346,6 @@ void Editor::retargetDrag(std::size_t destination) {
         row.targetX = target.x;
     }
     if (drag.preview) {
-        const auto inserted = drag.preview->selectionRanges.front();
-        const Range target{after.toDisplay(inserted.start), after.toDisplay(inserted.end)};
         std::erase_if(positions, [&](const CanvasRow& row) {
             return target.start <= row.text.start && row.text.start < target.end;
         });
@@ -489,11 +493,15 @@ void Editor::completeDrag() {
 }
 
 std::vector<RECT> Editor::dragBlockBounds(const Projection& view, const std::vector<CanvasRow>& rows,
-                                          const std::vector<Page>& pages, const Spread& spread) const {
+                                          const std::vector<Page>& pages, const Spread& spread,
+                                          std::span<const Range> held) const {
     std::vector<RECT> blocks;
     if (!settings_.workflow.hiddenBlock || rows.empty()) return blocks;
     for (const auto& fold : view.folds) {
         if (!fold.marker.length()) continue;
+        const auto heldAfter = std::upper_bound(held.begin(), held.end(), fold.section,
+            [](Offset offset, Range range) { return offset < range.start; });
+        if (heldAfter != held.begin() && fold.section < std::prev(heldAfter)->end) continue;
         const auto start = view.toDisplay(fold.section);
         const auto end = std::max(fold.secondRow.end, fold.lastRow.end) - 1;
         if (settings_.paged) {

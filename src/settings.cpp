@@ -40,6 +40,7 @@ struct SettingsDraft {
     StructureAnalysis unsaved;
     bool filling{};
     ToolbarSettings toolbar;
+    InterfaceStyle interfaceStyle;
     Palette dialogPalette{};
     const Palette* colors{&dialogPalette};
     std::array<ThemeSettings, 2> themes{};
@@ -48,6 +49,7 @@ struct SettingsDraft {
     bool previewVisited{};
     SettingsPage page{SettingsPage::appearance};
     HBRUSH canvasBrush{}, chromeBrush{};
+    Paint::Buffer buffer{};
     HFONT headingFont{}, sectionFont{};
     int toolDrag{-1};
     int toolOver{-1};
@@ -154,7 +156,6 @@ void initializeToolbarSettings(HWND dialog, SettingsDraft& draft) {
     for (const auto text : {L"Follow wrapping line", L"Workspace edge"})
         SendMessageW(placement, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     SendMessageW(placement, CB_SETCURSEL, static_cast<WPARAM>(draft.toolbar.position), 0);
-    CheckDlgButton(dialog, IDC_TOOLBAR_OUTLINES, draft.toolbar.outlined ? BST_CHECKED : BST_UNCHECKED);
     const auto list = GetDlgItem(dialog, IDC_TOOLBAR_LIST);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
     SendMessageW(list, LB_SETITEMHEIGHT, 0, MulDiv(34, GetDpiForWindow(dialog), 96));
@@ -295,7 +296,6 @@ void loadSettingsPage(HWND dialog, SettingsDraft& draft, SettingsPage page, cons
         SetDlgItemInt(dialog, IDC_FADE_RADIUS, settings.fadeRadius, FALSE);
         decimal(IDC_CHROME_DELAY, settings.chromeDelayMs / 1000.0);
         decimal(IDC_CHROME_FADE, settings.chromeFadeMs / 1000.0);
-        decimal(IDC_CHROME_OPACITY, settings.chromeOpacityPercent / 100.0);
         SetDlgItemInt(dialog, IDC_BUSY_SIZE, settings.busyCursor.size, TRUE);
         decimal(IDC_BUSY_PERIOD, settings.busyCursor.periodMs / 1000.0);
         SetDlgItemInt(dialog, IDC_BUSY_X, settings.busyCursor.x, TRUE);
@@ -356,7 +356,7 @@ void loadSettingsPage(HWND dialog, SettingsDraft& draft, SettingsPage page, cons
 }
 
 SettingsPage settingsPage(int id) {
-    if ((id >= IDC_THEME_VARIANT && id < IDC_THEME_VALUE_FIRST + 3) ||
+    if (id == IDC_TOOLBAR_OUTLINES || (id >= IDC_THEME_VARIANT && id <= IDC_THEME_TRANSPARENT) ||
         (id >= IDC_THEME_SWATCH_FIRST && id < IDC_THEME_SWATCH_FIRST + static_cast<int>(themeColors.size())))
         return SettingsPage::theme;
     if (id >= IDC_APPEARANCE_LABEL_FIRST && id < IDC_SHORTCUT_LABEL_FIRST + 20)
@@ -364,7 +364,7 @@ SettingsPage settingsPage(int id) {
     if ((id >= IDC_KEYS_FIRST && id < IDC_KEYS_FIRST + static_cast<int>(actionCount)) ||
         (id >= IDC_KEY_LABEL_FIRST && id < IDC_KEY_LABEL_FIRST + static_cast<int>(actionCount)))
         return SettingsPage::shortcuts;
-    if (id >= IDC_TOOLBAR_POSITION && id <= IDC_TOOLBAR_OUTLINES) return SettingsPage::toolbar;
+    if (id == IDC_TOOLBAR_POSITION || id == IDC_TOOLBAR_LIST) return SettingsPage::toolbar;
     if ((id >= IDC_ANALYSIS_PRESET && id <= IDC_CAP_ENABLED) ||
         (id >= IDC_FOLLOWING_EMPTY && id <= IDC_FOLLOWING_CAP))
         return SettingsPage::structure;
@@ -389,6 +389,7 @@ SettingsPage settingsPage(int id) {
 void displaySettingsPage(HWND dialog, SettingsDraft& draft, SettingsPage page) {
     draft.page = page;
     SendDlgItemMessageW(dialog, IDC_SETTINGS_TAB, LB_SETCURSEL, static_cast<WPARAM>(page), 0);
+    std::vector<std::pair<HWND, UINT>> changes;
     for (auto child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         auto id = GetDlgCtrlID(child);
         if (id == IDC_SETTINGS_TAB || id == IDOK || id == IDCANCEL || id == IDC_RESTORE_PAGE) continue;
@@ -396,9 +397,20 @@ void displaySettingsPage(HWND dialog, SettingsDraft& draft, SettingsPage page) {
             const auto buddy = reinterpret_cast<HWND>(SendMessageW(child, UDM_GETBUDDY, 0, 0));
             if (buddy) id = GetDlgCtrlID(buddy);
         }
-        ShowWindow(child, page == settingsPage(id) ? SW_SHOWNA : SW_HIDE);
+        const bool show = page == settingsPage(id);
+        const bool visible = (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (show == visible) continue;
+        constexpr UINT preserve = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+        changes.emplace_back(child, preserve | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
-    RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    if (!changes.empty()) {
+        auto batch = BeginDeferWindowPos(static_cast<int>(changes.size()));
+        for (const auto& [child, flags] : changes)
+            if (batch) batch = DeferWindowPos(batch, child, nullptr, 0, 0, 0, 0, flags);
+        if (!batch || !EndDeferWindowPos(batch))
+            for (const auto& [child, flags] : changes) SetWindowPos(child, nullptr, 0, 0, 0, 0, flags);
+    }
+    RedrawWindow(dialog, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 void settingsLabel(HDC dc, const wchar_t* text, RECT rect, COLORREF ink, UINT flags = DT_LEFT) {
@@ -562,32 +574,44 @@ void settingsIcon(HDC dc, SettingsPage page, int x, int y, int size, COLORREF in
     }
 }
 
+LRESULT CALLBACK settingsTabsProc(HWND tabs, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR) {
+    if (message == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, tabs, 0};
+        TrackMouseEvent(&track);
+    }
+    if (message == WM_MOUSEMOVE || message == WM_MOUSELEAVE) InvalidateRect(tabs, nullptr, FALSE);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(tabs, settingsTabsProc, id);
+    return DefSubclassProc(tabs, message, wParam, lParam);
+}
+
 void drawSettingsTab(const DRAWITEMSTRUCT& item, const SettingsDraft& draft) {
     if (item.itemID >= pageNames.size()) return;
     const auto& colors = *draft.colors;
     const auto& box = item.rcItem;
     const auto unit = [&](int px) { return MulDiv(px, GetDpiForWindow(item.hwndItem), 96); };
     const bool selected = (item.itemState & ODS_SELECTED) != 0;
+    POINT pointer{};
+    GetCursorPos(&pointer);
+    const bool overTabs = WindowFromPoint(pointer) == item.hwndItem;
+    ScreenToClient(item.hwndItem, &pointer);
+    const bool hot = overTabs && PtInRect(&box, pointer);
     fill(item.hDC, box, colors.chrome);
-    if (selected) {
-        roundRect(item.hDC, {box.left + unit(1), box.top + unit(2), box.right - unit(3), box.bottom - unit(2)}, unit(7), colors.selection);
-        fill(item.hDC, {box.left + unit(1), box.top + unit(9), box.left + unit(3), box.bottom - unit(9)}, colors.accent);
-    }
-    const auto ink = selected ? colors.accent : colors.muted;
+    if (selected || hot)
+        roundRect(item.hDC, {box.left + unit(1), box.top + unit(2), box.right - unit(3), box.bottom - unit(2)},
+            unit(7), selected ? colors.selection : colors.hover);
+    if (selected) fill(item.hDC, {box.left + unit(1), box.top + unit(9), box.left + unit(3), box.bottom - unit(9)}, colors.accent);
+    const auto ink = selected ? colors.accent : hot ? colors.ink : colors.muted;
     settingsIcon(item.hDC, static_cast<SettingsPage>(item.itemID), box.left + unit(11),
         (box.top + box.bottom - unit(16)) / 2, unit(16), ink);
     const auto previous = SelectObject(item.hDC, draft.sectionFont);
     settingsLabel(item.hDC, pageNames[item.itemID], {box.left + unit(36), box.top, box.right - unit(5), box.bottom}, ink);
     SelectObject(item.hDC, previous);
-    if (item.itemState & ODS_FOCUS)
-        DrawFocusRect(item.hDC, &box);
 }
 
-void paintSettings(HWND dialog, const SettingsDraft& draft) {
-    PAINTSTRUCT ps{};
-    const auto dc = BeginPaint(dialog, &ps);
-    RECT client{};
-    GetClientRect(dialog, &client);
+void paintSettings(HWND dialog, SettingsDraft& draft) {
+    Paint paint(dialog, draft.buffer);
+    const auto dc = paint.dc;
+    const auto client = paint.bounds;
     const auto& colors = *draft.colors;
     fill(dc, client, colors.canvas);
     const auto rail = dialogRect(dialog, 0, 0, 104, 277);
@@ -606,7 +630,7 @@ void paintSettings(HWND dialog, const SettingsDraft& draft) {
     };
     switch (draft.page) {
     case SettingsPage::appearance:
-        card(114, 44, 175, 96, L"Theme and opacity");
+        card(114, 44, 175, 76, L"Appearance");
         card(296, 44, 173, 174, L"Clean mode");
         card(114, 166, 175, 106, L"Busy pointer");
         break;
@@ -624,7 +648,7 @@ void paintSettings(HWND dialog, const SettingsDraft& draft) {
         card(114, 192, 355, 80, L"Text entry");
         break;
     case SettingsPage::toolbar:
-        card(114, 44, 355, 67, L"Placement and style");
+        card(114, 44, 355, 48, L"Placement");
         card(114, 122, 355, 150, L"Visible tools");
         break;
     case SettingsPage::shortcuts:
@@ -639,7 +663,6 @@ void paintSettings(HWND dialog, const SettingsDraft& draft) {
         break;
     }
     SelectObject(dc, previous);
-    EndPaint(dialog, &ps);
 }
 
 void drawSettingsCombo(const DRAWITEMSTRUCT& item, const SettingsDraft& draft) {
@@ -655,6 +678,40 @@ void drawSettingsCombo(const DRAWITEMSTRUCT& item, const SettingsDraft& draft) {
     box.left += MulDiv(5, GetDpiForWindow(item.hwndItem), 96);
     settingsLabel(item.hDC, text.c_str(), box, hot ? colors.accent : colors.ink);
 }
+LRESULT CALLBACK settingsComboListProc(HWND list, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(list, settingsComboListProc, id);
+    const auto result = DefSubclassProc(list, message, wParam, lParam);
+    if (message == WM_NCPAINT) {
+        const auto& colors = *reinterpret_cast<const Palette*>(data);
+        RECT bounds{};
+        GetWindowRect(list, &bounds);
+        OffsetRect(&bounds, -bounds.left, -bounds.top);
+        const auto dc = GetWindowDC(list);
+        if (dc) {
+            SetDCBrushColor(dc, colors.line);
+            FrameRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            ReleaseDC(list, dc);
+        }
+    }
+    return result;
+}
+
+void themeComboList(HWND combo, DWORD_PTR colors) {
+    COMBOBOXINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetComboBoxInfo(combo, &info) || !info.hwndList) return;
+    if (SetWindowSubclass(info.hwndList, settingsComboListProc, 1, colors)) {
+        const auto ex = GetWindowLongPtrW(info.hwndList, GWL_EXSTYLE);
+        const auto thin = ex & ~static_cast<LONG_PTR>(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        if (thin != ex) {
+            SetWindowLongPtrW(info.hwndList, GWL_EXSTYLE, thin);
+            SetWindowPos(info.hwndList, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        RedrawWindow(info.hwndList, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
+}
+
 enum class SettingsForm : UINT_PTR { combo = 1, stepper, slider };
 
 LRESULT CALLBACK settingsFormProc(HWND input, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
@@ -773,14 +830,17 @@ void setupSettingsEdit(HWND field) {
     SendMessageW(field, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(pad, pad));
 }
 
-void showThemeAdjustments(HWND dialog, const ThemeSettings& settings, bool position) {
-    static constexpr std::array names{L"Hue", L"Brightness", L"Contrast"};
-    const std::array values{settings.hue, settings.brightness, settings.contrast};
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        const auto suffix = i == 0 ? L"°" : L"%";
-        const auto label = std::wstring(names[i]) + L"   " + (values[i] > 0 ? L"+" : L"") + std::to_wstring(values[i]) + suffix;
-        SetDlgItemTextW(dialog, IDC_THEME_VALUE_FIRST + static_cast<int>(i), label.c_str());
-        if (position) SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST + static_cast<int>(i), TBM_SETPOS, TRUE, values[i]);
+void showThemeAdjustments(HWND dialog, const SettingsDraft& draft, bool position) {
+    const auto hue = draft.themes[draft.themeIndex].hue;
+    const auto opacity = draft.interfaceStyle.opacity;
+    const auto label = std::wstring(L"Hue shift  ") + (hue > 0 ? L"+" : L"") + std::to_wstring(hue) + L"°";
+    SetDlgItemTextW(dialog, IDC_THEME_HUE_VALUE, label.c_str());
+    SetDlgItemTextW(dialog, IDC_THEME_OPACITY_VALUE, (L"UI opacity  " + std::to_wstring(opacity) + L"%").c_str());
+    if (position) {
+        SendDlgItemMessageW(dialog, IDC_THEME_HUE, TBM_SETPOS, TRUE, hue);
+        SendDlgItemMessageW(dialog, IDC_THEME_OPACITY, TBM_SETPOS, TRUE, opacity);
+        CheckDlgButton(dialog, IDC_TOOLBAR_OUTLINES, draft.interfaceStyle.panelOutlines ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_THEME_TRANSPARENT, draft.interfaceStyle.transparentPanels ? BST_CHECKED : BST_UNCHECKED);
     }
 }
 
@@ -832,7 +892,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     if (message == WM_INITDIALOG) {
         const auto editor = reinterpret_cast<Editor*>(lParam);
         auto draft = std::unique_ptr<SettingsDraft>(new SettingsDraft{editor, editor->settings_.analysisPresets,
-            editor->settings_.analysis, true, editor->settings_.toolbar});
+            editor->settings_.analysis, true, editor->settings_.toolbar, editor->settings_.interfaceStyle});
         draft->dialogPalette = editor->palette();
         draft->themes = editor->settings_.themes;
         draft->themeIndex = editor->dark_ ? 1 : 0;
@@ -850,6 +910,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const BOOL darkCaption = editor->dark_;
         DwmSetWindowAttribute(dialog, 20, &darkCaption, sizeof(darkCaption));
         const auto tab = GetDlgItem(dialog, IDC_SETTINGS_TAB);
+        SetWindowSubclass(tab, settingsTabsProc, 1, 0);
         SendMessageW(tab, LB_SETITEMHEIGHT, 0, MulDiv(37, GetDpiForWindow(dialog), 96));
         for (const auto name : pageNames) SendMessageW(tab, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
         const auto options = [&](int id, std::initializer_list<const wchar_t*> labels) {
@@ -895,14 +956,15 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             if (type == L"Button")
                 SetWindowSubclass(child, settingsButtonProc, 1, colors);
             else if (type == L"Edit") {
-                setupSettingsEdit(child);
                 SetWindowSubclass(child, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(editor));
-            } else if (type == L"ComboBox")
+                setupSettingsEdit(child);
+            } else if (type == L"ComboBox") {
                 SetWindowSubclass(child, settingsFormProc, static_cast<UINT_PTR>(SettingsForm::combo), colors);
-            else if (id >= IDC_THEME_SLIDER_FIRST && id < IDC_THEME_SLIDER_FIRST + 3) {
-                const auto limit = id == IDC_THEME_SLIDER_FIRST ? 180 : 100;
-                SendMessageW(child, TBM_SETRANGEMIN, FALSE, -limit);
-                SendMessageW(child, TBM_SETRANGEMAX, FALSE, limit);
+                themeComboList(child, colors);
+            } else if (id == IDC_THEME_HUE || id == IDC_THEME_OPACITY) {
+                const bool hue = id == IDC_THEME_HUE;
+                SendMessageW(child, TBM_SETRANGEMIN, FALSE, hue ? -180 : 10);
+                SendMessageW(child, TBM_SETRANGEMAX, FALSE, hue ? 180 : 100);
                 SetWindowSubclass(child, settingsFormProc, static_cast<UINT_PTR>(SettingsForm::slider), colors);
             }
         }
@@ -938,7 +1000,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
             std::tuple{IDC_NUMBER_CHARACTERS, 1, 1000}})
             addSpin(documentSpin++, field, low, high);
         draft->filling = false;
-        showThemeAdjustments(dialog, draft->themes[draft->themeIndex], true);
+        showThemeAdjustments(dialog, *draft, true);
         draft->swatches = draft->themes[draft->themeIndex].adjusted();
         displaySettingsPage(dialog, *draft, SettingsPage::appearance);
         SetFocus(tab);
@@ -950,10 +1012,8 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     const auto editor = draft->editor;
     if (message == WM_NCDESTROY) {
         SetWindowLongPtrW(dialog, DWLP_USER, 0);
-        if (editor->themePreview_) {
-            editor->themePreview_.reset();
-            editor->repaintThemePreview(nullptr);
-        }
+        editor->themePreview_.reset();
+        editor->interfacePreview_.reset();
         delete draft;
         return FALSE;
     }
@@ -961,6 +1021,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         draft->swatches = draft->themes[draft->themeIndex].adjusted();
         const auto enabled = draft->previewVisited && IsDlgButtonChecked(dialog, IDC_THEME_PREVIEW) == BST_CHECKED;
         editor->themePreview_ = enabled ? std::optional{draft->swatches} : std::nullopt;
+        editor->interfacePreview_ = enabled ? std::optional{draft->interfaceStyle} : std::nullopt;
         const auto palette = editor->palette();
         if (draft->dialogPalette != palette) {
             draft->dialogPalette = palette;
@@ -975,12 +1036,11 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     };
     if (message == WM_HSCROLL && lParam) {
         const auto id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
-        if (id >= IDC_THEME_SLIDER_FIRST && id < IDC_THEME_SLIDER_FIRST + 3) {
-            auto& theme = draft->themes[draft->themeIndex];
-            theme.hue = static_cast<int>(SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST, TBM_GETPOS, 0, 0));
-            theme.brightness = static_cast<int>(SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST + 1, TBM_GETPOS, 0, 0));
-            theme.contrast = static_cast<int>(SendDlgItemMessageW(dialog, IDC_THEME_SLIDER_FIRST + 2, TBM_GETPOS, 0, 0));
-            showThemeAdjustments(dialog, theme, false);
+        if (id == IDC_THEME_HUE || id == IDC_THEME_OPACITY) {
+            const auto value = static_cast<int>(SendDlgItemMessageW(dialog, id, TBM_GETPOS, 0, 0));
+            if (id == IDC_THEME_HUE) draft->themes[draft->themeIndex].hue = value;
+            else draft->interfaceStyle.opacity = value;
+            showThemeAdjustments(dialog, *draft, false);
             preview();
             return TRUE;
         }
@@ -1032,6 +1092,10 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     }
     if (message != WM_COMMAND) return FALSE;
     const auto id = LOWORD(wParam);
+    if (HIWORD(wParam) == CBN_DROPDOWN && lParam) {
+        themeComboList(reinterpret_cast<HWND>(lParam), reinterpret_cast<DWORD_PTR>(draft->colors));
+        return TRUE;
+    }
     if (id == IDC_SETTINGS_TAB && HIWORD(wParam) == LBN_SELCHANGE) {
         const auto page = SendDlgItemMessageW(dialog, IDC_SETTINGS_TAB, LB_GETCURSEL, 0, 0);
         if (page >= 0 && page < static_cast<LRESULT>(SettingsPage::count)) {
@@ -1045,11 +1109,13 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
     }
     if (id == IDC_THEME_VARIANT && HIWORD(wParam) == CBN_SELCHANGE) {
         draft->themeIndex = SendDlgItemMessageW(dialog, IDC_THEME_VARIANT, CB_GETCURSEL, 0, 0) == 1 ? 1 : 0;
-        showThemeAdjustments(dialog, draft->themes[draft->themeIndex], true);
+        showThemeAdjustments(dialog, *draft, true);
         preview();
         return TRUE;
     }
-    if (id == IDC_THEME_PREVIEW && HIWORD(wParam) == BN_CLICKED) {
+    if ((id == IDC_THEME_PREVIEW || id == IDC_TOOLBAR_OUTLINES || id == IDC_THEME_TRANSPARENT) && HIWORD(wParam) == BN_CLICKED) {
+        draft->interfaceStyle.panelOutlines = IsDlgButtonChecked(dialog, IDC_TOOLBAR_OUTLINES) == BST_CHECKED;
+        draft->interfaceStyle.transparentPanels = IsDlgButtonChecked(dialog, IDC_THEME_TRANSPARENT) == BST_CHECKED;
         preview();
         return TRUE;
     }
@@ -1126,8 +1192,9 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const Settings defaults;
         if (draft->page == SettingsPage::theme) {
             draft->themes[draft->themeIndex] = defaults.themes[draft->themeIndex];
+            draft->interfaceStyle = defaults.interfaceStyle;
             CheckDlgButton(dialog, IDC_THEME_PREVIEW, BST_CHECKED);
-            showThemeAdjustments(dialog, draft->themes[draft->themeIndex], true);
+            showThemeAdjustments(dialog, *draft, true);
             preview();
         } else {
             loadSettingsPage(dialog, *draft, draft->page, defaults);
@@ -1142,6 +1209,7 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         };
         auto changes = editor->settings_;
         changes.themes = draft->themes;
+        changes.interfaceStyle = draft->interfaceStyle;
         changes.previewTheme = IsDlgButtonChecked(dialog, IDC_THEME_PREVIEW) == BST_CHECKED;
         changes.headerAnimation = static_cast<HeaderAnimation>(SendDlgItemMessageW(dialog, IDC_HEADER, CB_GETCURSEL, 0, 0));
         const auto theme = SendDlgItemMessageW(dialog, IDC_THEME, CB_GETCURSEL, 0, 0);
@@ -1188,9 +1256,6 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         const auto fade = decimal(IDC_CHROME_FADE, 0.0, 10.0, L"Enter a fade duration from 0 to 10 seconds.");
         if (!fade) return TRUE;
         changes.chromeFadeMs = static_cast<int>(std::lround(*fade * 1000.0));
-        const auto opacity = decimal(IDC_CHROME_OPACITY, 0.1, 1.0, L"Enter an opacity from 0.1 to 1.0.");
-        if (!opacity) return TRUE;
-        changes.chromeOpacityPercent = static_cast<int>(std::lround(*opacity * 100.0));
         for (const auto& [field, value, low, high] : {
             std::tuple{IDC_BUSY_SIZE, &changes.busyCursor.size, 8, 48},
             std::tuple{IDC_BUSY_X, &changes.busyCursor.x, -48, 72},
@@ -1247,7 +1312,6 @@ INT_PTR CALLBACK Editor::settingsProc(HWND dialog, UINT message, WPARAM wParam, 
         }
         changes.analysis = *rules;
         changes.toolbar = draft->toolbar;
-        changes.toolbar.outlined = IsDlgButtonChecked(dialog, IDC_TOOLBAR_OUTLINES) == BST_CHECKED;
         changes.toolbar.position = SendDlgItemMessageW(dialog, IDC_TOOLBAR_POSITION, CB_GETCURSEL, 0, 0) == 1 ?
             ToolbarPosition::workspaceEdge : ToolbarPosition::followWrapping;
         changes.preserveInlineTabs = IsDlgButtonChecked(dialog, IDC_PRESERVE_INLINE_TABS) == BST_CHECKED;
@@ -1288,8 +1352,8 @@ INT_PTR CALLBACK Editor::settingsPresetProc(HWND dialog, UINT message, WPARAM wP
         const auto draft = reinterpret_cast<PresetNameDraft*>(lParam);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         const auto field = GetDlgItem(dialog, IDC_PRESET_NAME);
-        setupSettingsEdit(field);
         SetWindowSubclass(field, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(draft->editor));
+        setupSettingsEdit(field);
         for (const auto id : {IDOK, IDCANCEL})
             SetWindowSubclass(GetDlgItem(dialog, id), settingsButtonProc, 1, reinterpret_cast<DWORD_PTR>(draft->colors));
         SetWindowTextW(field, draft->name.c_str());
@@ -1338,8 +1402,8 @@ INT_PTR CALLBACK Editor::settingsColorProc(HWND dialog, UINT message, WPARAM wPa
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         SetWindowTextW(dialog, draft->name);
         const auto hex = GetDlgItem(dialog, IDC_COLOR_HEX);
-        setupSettingsEdit(hex);
         SetWindowSubclass(hex, secondaryEditProc, 1, reinterpret_cast<DWORD_PTR>(draft->editor));
+        setupSettingsEdit(hex);
         SendMessageW(hex, EM_SETLIMITTEXT, 7, 0);
         for (int n = 0; n < 3; ++n) {
             const auto slider = GetDlgItem(dialog, IDC_COLOR_SLIDER_FIRST + n);

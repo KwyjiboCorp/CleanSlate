@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace slate {
 double animationProgress(ULONGLONG started, double duration) {
@@ -916,6 +917,7 @@ LRESULT Editor::headerMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         captionPress_.reset();
         return 0;
     case WM_MOUSEMOVE: {
+        updateToolbarPointer();
         if (captionPress_) {
             POINT screen = point;
             ClientToScreen(header_, &screen);
@@ -937,6 +939,7 @@ LRESULT Editor::headerMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        updateToolbarPointer();
         hotPart_ = HeaderPart::none;
         InvalidateRect(header_, nullptr, FALSE);
         return 0;
@@ -989,6 +992,7 @@ LRESULT Editor::statusMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         if (zoomGrab_) { zoomGrab_ = false; saveSettings(); }
         return 0;
     case WM_MOUSEMOVE: {
+        updateToolbarPointer();
         if (zoomGrab_) zoomAtPointer();
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, status_, 0};
         TrackMouseEvent(&track);
@@ -996,6 +1000,7 @@ LRESULT Editor::statusMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSELEAVE:
+        updateToolbarPointer();
         InvalidateRect(status_, nullptr, FALSE);
         return 0;
     }
@@ -1008,7 +1013,7 @@ void Editor::positionBar(HWND bar, int height, bool bottom, bool autoHide, const
     const bool sliding = autoHide && settings_.headerAnimation == HeaderAnimation::slide;
     const auto offset = sliding ? static_cast<int>(std::lround(height * (1.0 - animation.progress))) : 0;
     const int top = bottom ? client.bottom - height + offset : -offset;
-    const double opacity = settings_.chromeOpacityPercent / 100.0 * (autoHide && !sliding ? animation.progress : 1.0);
+    const double opacity = interfaceStyle().opacity / 100.0 * (autoHide && !sliding ? animation.progress : 1.0);
     const auto alpha = static_cast<BYTE>(std::lround(255 * opacity));
     const bool visible = !(bottom && (rolled_ || rollStarted_)) && alpha != 0 && (!sliding || animation.progress > 0.001);
     RECT previous{};
@@ -1199,9 +1204,13 @@ void Editor::fitMaximizedWindow(bool raise) {
 void Editor::toggleMaximize() {
     if (rolled_ || rollStarted_) return;
     changingWindowMode_ = true;
+    bool unpinned = false;
     if (!maximized_) {
         savedWindow_.length = sizeof(savedWindow_);
         GetWindowPlacement(window_, &savedWindow_);
+        unpinned = std::exchange(settings_.pin, false);
+        if (unpinned) SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         maximized_ = true;
         if (settings_.cleanOnMaximize) setCleanMode(true);
         fitMaximizedWindow(true);
@@ -1215,6 +1224,7 @@ void Editor::toggleMaximize() {
     changingWindowMode_ = false;
     layout();
     InvalidateRect(header_, nullptr, FALSE);
+    if (unpinned) saveSettings();
 }
 
 
